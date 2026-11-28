@@ -8,14 +8,14 @@
 #   runs file  one run per line: "<out dir> <run_cifar args>", out dir relative to the repo (runs_ss/...). Refused if
 #              any out dir already exists here (results are never merged or overwritten).
 # Environment: UNIT_TIMEOUT (required: per-run cap on the pod), NPROC (runs at once, default 30), INSTANCE (RunPod
-# instance type, default the yaml's cpu5c-32-64; e.g. cpu5c-16-32 for a small round), IDLE (autostop
+# instance types to try in order, space-separated, until one has capacity; default "cpu5c-32-64 cpu3c-32-64"), IDLE (autostop
 # minutes, a money backstop with --down; default 240: the reaper pulls and downs a finished pod within ~10 min).
 # Records: runs_ss/pods/<pod>/ (runs.txt, COMMIT, launch.log; the reaper adds reap.log and the pulled pod_logs/).
 set -u
 cd "$(dirname "$0")/.."
 export PATH="$HOME/bin:$PATH"
 POD=${1:?pod name}; RUNS=${2:?runs file}
-NPROC=${NPROC:-30}; INSTANCE=${INSTANCE:-cpu5c-32-64}; IDLE=${IDLE:-240}; UNIT_TIMEOUT=${UNIT_TIMEOUT:-}
+NPROC=${NPROC:-30}; INSTANCE=${INSTANCE:-cpu5c-32-64 cpu3c-32-64}; IDLE=${IDLE:-240}; UNIT_TIMEOUT=${UNIT_TIMEOUT:-}
 REC=runs_ss/pods/$POD; STAGE=$HOME/dev/claude/staging/ss_pods/$POD
 [[ "$POD" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "pod name: lowercase letters, digits, '-'"; exit 2; }
 [[ "$UNIT_TIMEOUT" =~ ^[1-9][0-9]*[smhd]?$ ]] || { echo "set UNIT_TIMEOUT, e.g. 20h"; exit 2; }
@@ -41,12 +41,17 @@ echo "$COMMIT" > "$STAGE/COMMIT"; echo "$COMMIT" > "$REC/COMMIT"
 SHA=$(cd ~/dev/claude/cifar-100-python && sha256sum train test meta | sha256sum | cut -c1-64)
 say() { echo "[$(date '+%F %T')] $*" | tee -a "$REC/launch.log"; }
 say "launch $POD: $(grep -c . "$RUNS") runs, $INSTANCE, NPROC $NPROC, UNIT_TIMEOUT $UNIT_TIMEOUT, commit $COMMIT"
-sky launch -y -d -c "$POD" sky/ss_pod.yaml --instance-type "$INSTANCE" --workdir "$STAGE" --env NPROC="$NPROC" --env UNIT_TIMEOUT="$UNIT_TIMEOUT" \
-  --env CIFAR_SHA256="$SHA" >> "$REC/launch.log" 2>&1
-rc=$?
+rc=1
+for inst in $INSTANCE; do
+  say "trying $inst"
+  sky launch -y -d -c "$POD" sky/ss_pod.yaml --instance-type "$inst" --workdir "$STAGE" --env NPROC="$NPROC" \
+    --env UNIT_TIMEOUT="$UNIT_TIMEOUT" --env CIFAR_SHA256="$SHA" >> "$REC/launch.log" 2>&1
+  rc=$?; [ $rc = 0 ] && { say "launched on $inst"; break; }
+  grep -q ResourcesUnavailableError "$REC/launch.log" || break   # retry only for lack of capacity
+done
 say "sky launch exit $rc"
 sky autostop "$POD" -i "$IDLE" --down -y >> "$REC/launch.log" 2>&1 && say "autostop $IDLE min --down set" \
   || say "ALERT: autostop not set"
-[ $rc = 0 ] || { say "LAUNCH_FAILED (reaper still started: it downs a pod with no job)"; }
+[ $rc = 0 ] || { say "LAUNCH_FAILED: no reaper started; check sky status for a half-made pod"; exit 1; }
 setsid nohup bash sky/ss_reap.sh "$POD" > /dev/null 2>&1 < /dev/null &
 say "reaper started (pid $!)"
