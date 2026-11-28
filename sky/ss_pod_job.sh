@@ -12,6 +12,8 @@ one() { out=$1; shift; [ -e $out/summary.json ] && return; mkdir -p "$(dirname $
   if [ $rc = 0 ]; then echo "$(date -u '+%F %T') done $out $(grep -o 'Overall": [0-9.]*' $out/summary.json | head -1)" >> $LOG/queue.log
   else echo "$(date -u '+%F %T') FAILED $out rc $rc" >> $LOG/queue.log; fi; }
 export -f one
+for f in $(grep -o -- '--preproc [^ ]*' pod_runs.txt | cut -d' ' -f2 | sort -u); do   # pre-flight: inputs present
+  [ -e "$f" ] || { echo "$(date -u '+%F %T') missing input $f: nothing run" | tee -a $LOG/queue.log > $LOG/NO_START; exit 2; }; done
 echo "$(date -u '+%F %T') start $(wc -l < pod_runs.txt) runs, NPROC $NPROC, commit $(cat COMMIT)" >> $LOG/queue.log
 sed "s/ *$//" pod_runs.txt | grep -v '^$' | xargs -P "$NPROC" -L 1 bash -c 'one "$@"' _
 echo "$(date -u '+%F %T') done $(grep -c ' done ' $LOG/queue.log) failed $(grep -c FAILED $LOG/queue.log)" | tee $LOG/ALL_DONE

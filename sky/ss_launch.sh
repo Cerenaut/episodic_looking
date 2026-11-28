@@ -33,6 +33,7 @@ mkdir -p "$REC" "$(dirname "$STAGE")"
 [ -e "$STAGE" ] && { echo "$STAGE exists"; exit 2; }
 mkdir "$STAGE"
 git archive HEAD | tar -x -C "$STAGE"
+touch "$STAGE/.skyignore"   # SkyPilot syncs by .skyignore if present, else .gitignore (which ignores runs_*/)
 mkdir -p "$STAGE/runs_ss/preproc/tinyimagenet_conv_c32_s0"
 cp runs_ss/preproc/tinyimagenet_conv_c32_s0/preproc.pt "$STAGE/runs_ss/preproc/tinyimagenet_conv_c32_s0/"
 cp "$RUNS" "$STAGE/pod_runs.txt"; cp "$RUNS" "$REC/runs.txt"

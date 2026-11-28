@@ -26,6 +26,10 @@ while :; do
   if [ $fails -ge 3 ]; then
     if ! sky status "$POD" 2>/dev/null | grep -q "UP"; then say "ALERT: pod not UP and unreachable; reaper exiting"; exit 1; fi
   fi
+  if [ -e "$REC/pod_logs/NO_START" ]; then
+    say "ALERT: pod job did not start: $(cat "$REC/pod_logs/NO_START")"
+    sky down -y "$POD" >> "$REC/reap.log" 2>&1 && say "REAPED $POD (nothing ran)"; say "reaper exiting"; exit 1
+  fi
   if [ -e "$REC/pod_logs/ALL_DONE" ]; then
     sleep 30; pull || { say "final pull failed; retrying"; sleep "$PERIOD"; continue; }
     missing=0
