@@ -23,7 +23,8 @@ setup: |
   export PATH=$HOME/.local/bin:$PATH
   test -x .venv/bin/python || uv venv -q -p 3.12 .venv
   uv pip install -q --python .venv/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
-  uv pip install -q --python .venv/bin/python numpy==2.5.2 matplotlib==3.11.2
+  grep -vE '^(nvidia-|cuda-|triton|torch==|torchvision)' requirements.txt > /tmp/req_cpu.txt   # the repo's pins, CPU
+  uv pip install -q --python .venv/bin/python -r /tmp/req_cpu.txt
   .venv/bin/python -c "import torch, numpy; print('torch', torch.__version__, 'numpy', numpy.__version__)"
 run: |
   cd ~/sky_workdir
