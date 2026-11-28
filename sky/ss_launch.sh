@@ -1,0 +1,51 @@
+#!/bin/bash
+# Launch one CPU pod of single-stream CIFAR runs from Rodney (sky/ss_pod.yaml -> sky/ss_pod_job.sh) and start its
+# reaper (sky/ss_reap.sh). The pod's workdir is a git archive of HEAD (clean tree required) plus the preprocessor
+# checkpoint and the run list; results land on the pod at the same relative paths and are mirrored back into this
+# repo while it runs.
+#
+# Usage: UNIT_TIMEOUT=<timeout(1) duration> bash sky/ss_launch.sh <pod name> <runs file>
+#   runs file  one run per line: "<out dir> <run_cifar args>", out dir relative to the repo (runs_ss/...). Refused if
+#              any out dir already exists here (results are never merged or overwritten).
+# Environment: UNIT_TIMEOUT (required: per-run cap on the pod), NPROC (runs at once, default 30), INSTANCE (RunPod
+# instance type, default the yaml's cpu5c-32-64; e.g. cpu5c-16-32 for a small round), IDLE (autostop
+# minutes, a money backstop with --down; default 240: the reaper pulls and downs a finished pod within ~10 min).
+# Records: runs_ss/pods/<pod>/ (runs.txt, COMMIT, launch.log; the reaper adds reap.log and the pulled pod_logs/).
+set -u
+cd "$(dirname "$0")/.."
+export PATH="$HOME/bin:$PATH"
+POD=${1:?pod name}; RUNS=${2:?runs file}
+NPROC=${NPROC:-30}; INSTANCE=${INSTANCE:-cpu5c-32-64}; IDLE=${IDLE:-240}; UNIT_TIMEOUT=${UNIT_TIMEOUT:-}
+REC=runs_ss/pods/$POD; STAGE=$HOME/dev/claude/staging/ss_pods/$POD
+[[ "$POD" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "pod name: lowercase letters, digits, '-'"; exit 2; }
+[[ "$UNIT_TIMEOUT" =~ ^[1-9][0-9]*[smhd]?$ ]] || { echo "set UNIT_TIMEOUT, e.g. 20h"; exit 2; }
+[ -e "$REC" ] && { echo "$REC exists: pod names are not reused"; exit 2; }
+[ -z "$(git status --porcelain --untracked-files=normal)" ] || { echo "uncommitted changes: commit first"; exit 2; }
+bad=0
+while read -r out rest; do [ -z "$out" ] && continue
+  case "$out" in runs_ss/*) ;; *) echo "out dir not under runs_ss/: $out"; bad=1 ;; esac
+  [ -e "$out" ] && { echo "exists here: $out"; bad=1; }
+done < "$RUNS"
+[ $bad = 0 ] || exit 2
+dups=$(awk 'NF{print $1}' "$RUNS" | sort | uniq -d); [ -z "$dups" ] || { echo "duplicate out dirs: $dups"; exit 2; }
+COMMIT=$(git rev-parse --short HEAD)
+mkdir -p "$REC" "$(dirname "$STAGE")"
+[ -e "$STAGE" ] && { echo "$STAGE exists"; exit 2; }
+mkdir "$STAGE"
+git archive HEAD | tar -x -C "$STAGE"
+mkdir -p "$STAGE/runs_ss/preproc/tinyimagenet_conv_c32_s0"
+cp runs_ss/preproc/tinyimagenet_conv_c32_s0/preproc.pt "$STAGE/runs_ss/preproc/tinyimagenet_conv_c32_s0/"
+cp "$RUNS" "$STAGE/pod_runs.txt"; cp "$RUNS" "$REC/runs.txt"
+echo "$COMMIT" > "$STAGE/COMMIT"; echo "$COMMIT" > "$REC/COMMIT"
+SHA=$(cd ~/dev/claude/cifar-100-python && sha256sum train test meta | sha256sum | cut -c1-64)
+say() { echo "[$(date '+%F %T')] $*" | tee -a "$REC/launch.log"; }
+say "launch $POD: $(grep -c . "$RUNS") runs, $INSTANCE, NPROC $NPROC, UNIT_TIMEOUT $UNIT_TIMEOUT, commit $COMMIT"
+sky launch -y -d -c "$POD" sky/ss_pod.yaml --instance-type "$INSTANCE" --workdir "$STAGE" --env NPROC="$NPROC" --env UNIT_TIMEOUT="$UNIT_TIMEOUT" \
+  --env CIFAR_SHA256="$SHA" >> "$REC/launch.log" 2>&1
+rc=$?
+say "sky launch exit $rc"
+sky autostop "$POD" -i "$IDLE" --down -y >> "$REC/launch.log" 2>&1 && say "autostop $IDLE min --down set" \
+  || say "ALERT: autostop not set"
+[ $rc = 0 ] || { say "LAUNCH_FAILED (reaper still started: it downs a pod with no job)"; }
+setsid nohup bash sky/ss_reap.sh "$POD" > /dev/null 2>&1 < /dev/null &
+say "reaper started (pid $!)"

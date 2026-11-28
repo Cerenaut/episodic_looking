@@ -1,0 +1,30 @@
+# One CPU pod of single-stream CIFAR runs (run_cifar, --threads 1 each). Launch with sky/ss_launch.sh, which builds the
+# workdir (a git archive of the commit + the preprocessor checkpoint + the run list), passes the env values below and
+# starts the reaper (sky/ss_reap.sh: mirrors results to Rodney while the pod runs, verifies, then tears it down).
+name: ss-pod
+resources:
+  infra: runpod
+  instance_type: cpu5c-32-64   # 32 vCPU, 64 GB, ~$1.12/h (RunPod catalog v8); runs need ~1.5 GB each
+  disk_size: 40
+file_mounts:
+  # = run_cifar's default --cifar-root (~/dev/claude/cifar-100-python); sha256-checked in setup
+  ~/dev/claude/cifar-100-python: ~/dev/claude/cifar-100-python
+envs:
+  NPROC: "30"
+  UNIT_TIMEOUT: ""
+  CIFAR_SHA256: ""
+setup: |
+  set -e
+  nproc; free -g | head -2
+  cd ~/sky_workdir
+  [ "$(cd ~/dev/claude/cifar-100-python && sha256sum train test meta | sha256sum | cut -c1-64)" = "$CIFAR_SHA256" ] \
+    || { echo "CIFAR-100 sha256 mismatch"; exit 1; }
+  command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
+  export PATH=$HOME/.local/bin:$PATH
+  test -x .venv/bin/python || uv venv -q -p 3.12 .venv
+  uv pip install -q --python .venv/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+  uv pip install -q --python .venv/bin/python numpy==2.5.2 matplotlib==3.11.2
+  .venv/bin/python -c "import torch, numpy; print('torch', torch.__version__, 'numpy', numpy.__version__)"
+run: |
+  cd ~/sky_workdir
+  bash sky/ss_pod_job.sh
