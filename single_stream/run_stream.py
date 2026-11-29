@@ -167,7 +167,7 @@ def build_parser(description=__doc__):
                    help="cls: the STM restarts from its initial state after each LTM replay update (a sleep: every "
                         "--replay-period exposures, --replay-steps steps)")
     p.add_argument("--sleep-reset-stm-every", type=int, default=1,
-                   help="cls, with --sleep-reset-stm: reset after every n-th sleep only (1 = each sleep)")
+                   help="cls, with --sleep-reset-stm: reset after every n-th sleep only (1 = each sleep, 0 = never)")
     p.add_argument("--stm-sparse-init", default="none", choices=["none", "critic", "actor", "both"],
                    help="sparsity-aware init (layers after the masked one scaled by sqrt(H/k), hidden biases 0)")
     p.add_argument("--stm-step-input", action="store_true", help="fraction of the episode remaining as an STM input")

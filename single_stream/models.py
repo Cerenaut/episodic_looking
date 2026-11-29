@@ -560,7 +560,8 @@ class CLSModel(StreamModel):
     3. The LTM's own step (buffer write; every `period` exposures, a replay update of `steps` steps).
     4. `reset_on_sleep` (Dave 5 Nov 2026): after each LTM replay update (a sleep), the STM restarts from its initial
        state (a fresh RLSTM from `stm_factory`), so it never double-counts what the LTM has just consolidated.
-       `reset_every` (Dave 29 Nov 2026): reset only after every n-th sleep (1 = each sleep), so the STM spans n sleeps.
+       `reset_every` (Dave 29 Nov 2026): reset only after every n-th sleep (1 = each sleep), so the STM spans n sleeps;
+       0 = never (the STM is kept for the whole run).
 
     `stm_buffer` (Dave 8 Nov 2026): the STM's own replay buffer (a RingBuffer = FIFO, or a PriorityBuffer), or None
     to replay from the LTM's buffer. Each live sample is written to it while the STM is online, with novelty = the
@@ -588,8 +589,8 @@ class CLSModel(StreamModel):
                  side=None):
         if reset_on_sleep and stm_factory is None:
             raise ValueError("reset_on_sleep needs stm_factory")
-        if reset_every < 1:
-            raise ValueError("reset_every must be >= 1")
+        if reset_every < 0:
+            raise ValueError("reset_every must be >= 0 (0 = never)")
         self.ltm = ltm
         self.stm = stm
         self.repeats = repeats
@@ -700,7 +701,7 @@ class CLSModel(StreamModel):
         self.ltm.observe(x, y)
         if self.ltm.updates > before:
             self.sleeps += 1
-        if self.reset_on_sleep and self.ltm.updates > before and self.sleeps % self.reset_every == 0:
+        if self.reset_on_sleep and self.ltm.updates > before and self.reset_every and self.sleeps % self.reset_every == 0:
             self.stm_episodes_before += self.stm.episodes
             with side_context(self.side):
                 self.stm = self.stm_factory()

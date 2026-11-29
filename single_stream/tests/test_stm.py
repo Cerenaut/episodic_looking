@@ -331,7 +331,16 @@ class TestCLSScheduling(unittest.TestCase):
         self.assertEqual(cls.stm.episodes, 4)  # exposures 9 and 10
         self.assertEqual(cls.stm.episodes + cls.stm_episodes_before, cls.live_episodes)
         with self.assertRaises(ValueError):
-            self._cls(reset_on_sleep=True, reset_every=0)
+            self._cls(reset_on_sleep=True, reset_every=-1)
+
+    def test_reset_every_zero_is_never(self):
+        cls, _ = self._cls(period=4, repeats=2, reset_on_sleep=True, reset_every=0)
+        first = cls.stm
+        for i in range(10):
+            cls.observe(torch.rand(1, 49 * 8), torch.tensor([i % 10]))
+        self.assertEqual((cls.ltm.updates, cls.sleeps, cls.resets), (2, 2, 0))
+        self.assertIs(cls.stm, first)
+        self.assertEqual(cls.stm.episodes, cls.live_episodes)
 
     def test_own_stm_buffer(self):
         specs = part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long))
