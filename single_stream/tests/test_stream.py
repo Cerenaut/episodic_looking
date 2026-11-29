@@ -282,6 +282,24 @@ class TestBuffers(unittest.TestCase):
         self.assertEqual(buf.num_values(), 10 * 4 + 10)
         self.assertEqual(sorted(buf.ages().tolist()), list(range(10)))
 
+    def test_priority_sample_recent(self):
+        buf = PriorityBuffer(10, self.image_label_parts(3), alpha_replay=60.0, seed=0)
+        self.offer(buf, torch.rand(10, 3), torch.arange(10), torch.linspace(0.9, 0, 10))  # latest least novel
+        # short half-life: the latest; weights 2^(-age / h), age 0 = the latest
+        (_, y), _ = buf.sample_recent(3, 0.01)
+        self.assertEqual(sorted(y.tolist()), [7, 8, 9])
+        scores, state = buf.score.clone(), buf.gen.get_state()
+        g = torch.Generator().manual_seed(1)
+        counts = Counter(int(buf.sample_recent(1, 1.0, generator=g)[0][1]) for _ in range(4000))
+        self.assertAlmostEqual(counts[9] / counts[8], 2.0, delta=0.25)
+        self.assertAlmostEqual(counts[8] / counts[7], 2.0, delta=0.35)
+        # long half-life: about uniform
+        counts = Counter(int(buf.sample_recent(1, 1e9, generator=g)[0][1]) for _ in range(4000))
+        self.assertAlmostEqual(min(counts.values()) / 400, 1.0, delta=0.2)
+        # with a generator: scores and the buffer's own generator untouched
+        torch.testing.assert_close(buf.score, scores)
+        self.assertTrue(torch.equal(buf.gen.get_state(), state))
+
     def test_model_rescores_replayed_samples(self):
         torch.manual_seed(0)
         buf = PriorityBuffer(8, self.image_label_parts(4), seed=0)

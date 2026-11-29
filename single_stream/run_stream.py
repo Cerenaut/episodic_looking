@@ -130,9 +130,12 @@ def build_parser(description=__doc__):
     p.add_argument("--stm-gain-eps", type=float, default=0.02)
     p.add_argument("--stm-interleave", type=int, default=0,
                    help="STM replay episodes (from the LTM's buffer) before each repeat after the first")
-    p.add_argument("--stm-buffer", default="shared", choices=["shared", "ring", "priority"],
-                   help="STM replay source: the LTM's buffer (shared), or its own FIFO (ring) or priority buffer "
-                        "(--alpha-evict / --alpha-replay as the LTM's), never wiped")
+    p.add_argument("--stm-buffer", default="shared", choices=["shared", "shared-recent", "ring", "priority"],
+                   help="STM replay source: the LTM's buffer (shared: its priority; shared-recent: by recency, "
+                        "--stm-recency-halflife), or its own FIFO (ring) or priority buffer (--alpha-evict / "
+                        "--alpha-replay as the LTM's), never wiped")
+    p.add_argument("--stm-recency-halflife", type=float, default=None,
+                   help="shared-recent: draw weight 2^(-age / this), age in exposures since the sample was written")
     p.add_argument("--stm-buffer-capacity", type=int, default=256)
     p.add_argument("--stm-trace", action="store_true",
                    help="diagnostic: log the STM's adaptive loop per live exposure to stm_trace.jsonl (run_tasks)")
@@ -267,6 +270,10 @@ def build_cls(args, ltm, net, train):
         stm = build_stm(args, net, train.num_classes)
     initial = copy.deepcopy(stm.model)  # --sleep-reset-stm restarts from here
     stm_buffer = None
+    if (args.stm_buffer == "shared-recent") != (args.stm_recency_halflife is not None):
+        raise ValueError("--stm-recency-halflife goes with --stm-buffer shared-recent (and it needs one)")
+    if args.stm_buffer == "shared-recent" and args.buffer != "priority":
+        raise ValueError("--stm-buffer shared-recent needs the LTM's --buffer priority (it keeps sample ages)")
     if args.stm_buffer == "ring":
         stm_buffer = RingBuffer(args.stm_buffer_capacity, parts, seed=args.seed + 1)
     elif args.stm_buffer == "priority":
@@ -283,7 +290,8 @@ def build_cls(args, ltm, net, train):
                     patience=args.stm_patience, gain_eps=args.stm_gain_eps, interleave=args.stm_interleave,
                     reset_on_sleep=args.sleep_reset_stm, reset_every=args.sleep_reset_stm_every, stm_factory=stm_factory,
                     stm_delay=args.stm_delay,
-                    stm_buffer=stm_buffer, side=side)
+                    stm_buffer=stm_buffer, side=side,
+                    recency_halflife=args.stm_recency_halflife if args.stm_buffer == "shared-recent" else None)
 
 
 def stm_seed(args):

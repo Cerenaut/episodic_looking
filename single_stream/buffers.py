@@ -282,5 +282,13 @@ class PriorityBuffer(Buffer):
         """Offered samples since admission, per stored sample (metrics)."""
         return self.offered - self.admitted_at[:self.size]
 
+    def sample_recent(self, n, halflife, generator=None):
+        """n stored samples drawn by recency instead of priority (a fast learner's replay from this buffer, Dave
+        29 Nov 2026): weight 2^(-age / halflife), age = `ages()` (0 = the latest). Scores and
+        the buffer's own generator are untouched. Returns (parts; cell indices), as `sample`."""
+        w = torch.pow(2.0, -self.ages().double() / halflife)
+        idx = torch.multinomial(w, n, replacement=self.size < n, generator=generator if generator is not None else self.gen)
+        return self.unpack(self.buf[idx]), idx
+
     def num_values(self):
         return self.buf.numel() + self.score.numel()

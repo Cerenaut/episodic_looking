@@ -342,6 +342,25 @@ class TestCLSScheduling(unittest.TestCase):
         self.assertIs(cls.stm, first)
         self.assertEqual(cls.stm.episodes, cls.live_episodes)
 
+    def test_shared_recent_replay(self):
+        cls, _ = self._cls(period=4, repeats=2, interleave=1, reset_on_sleep=True, recency_halflife=0.01)
+        replays = []
+        for i in range(6):
+            real = type(cls.stm).episode.__get__(cls.stm)  # the unwrapped method (resets replace the STM)
+            def spy(x, y=None, _real=real, _i=i, **kw):
+                if y is not None and int(y) != _i:
+                    replays.append(int(y))
+                return _real(x, y, **kw)
+            cls.stm.episode = spy
+            cls.observe(torch.rand(1, 49 * 8), torch.tensor([i]))
+        # from the second exposure, the one interleaved replay is the latest LTM buffer sample (exposure i - 1)
+        self.assertEqual(replays, [0, 1, 2, 3, 4])
+        self.assertEqual(cls.replay_episodes, 5)
+        self.assertEqual(cls.ltm.buffer.written, 6)
+        for bad in (dict(recency_halflife=0.0), dict(recency_halflife=8.0, stm_buffer=cls.ltm.buffer)):
+            with self.assertRaises(ValueError):
+                self._cls(**bad)
+
     def test_own_stm_buffer(self):
         specs = part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long))
         for own in (RingBuffer(3, specs), PriorityBuffer(3, specs, alpha_evict=3, alpha_replay=1)):

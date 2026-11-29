@@ -568,6 +568,10 @@ class CLSModel(StreamModel):
     STM's error on it, 1 - p(y), before learning; replayed samples are rescored with the replay episode's error. It is
     never wiped (not at sleeps either): older samples age out as new ones arrive.
 
+    `recency_halflife` (Dave 29 Nov 2026, "shared-recent"): with the LTM's buffer (stm_buffer None), the STM's replay
+    draws weight each stored sample by 2^(-age / halflife) (age in exposures since it was written; the buffer is
+    written every exposure) instead of the LTM's priority: recent samples mostly, with a tail into older classes.
+
     `trace` (diagnostic, Dave 8 Nov 2026): None, or a list to which each live exposure appends a record of the
     adaptive loop: p(y) before learning (p0), per block the probe after the live episode and after the next
     interleaved replay episode, the repeats used, why it stopped, and p(y) at the end (p_end). The extra probes run
@@ -586,9 +590,12 @@ class CLSModel(StreamModel):
 
     def __init__(self, ltm, stm, repeats=1, replay_ratio=0.0, learn_live=True, block=0, stop_p=1.0, patience=0,
                  gain_eps=0.02, interleave=0, reset_on_sleep=False, reset_every=1, stm_factory=None, stm_delay=0, stm_buffer=None,
-                 side=None):
+                 recency_halflife=None, side=None):
         if reset_on_sleep and stm_factory is None:
             raise ValueError("reset_on_sleep needs stm_factory")
+        if recency_halflife is not None and (stm_buffer is not None or recency_halflife <= 0):
+            raise ValueError("recency_halflife: > 0, and only with the LTM's buffer (stm_buffer None)")
+        self.recency_halflife = recency_halflife
         if reset_every < 0:
             raise ValueError("reset_every must be >= 0 (0 = never)")
         self.ltm = ltm
@@ -631,7 +638,10 @@ class CLSModel(StreamModel):
             if buffer.written == 0:
                 return
             gen = self.side.gen if self.side is not None and self.stm_buffer is None else None
-            (bx, by), idx = buffer.sample(1, generator=gen)
+            if self.recency_halflife is not None and self.stm_buffer is None:
+                (bx, by), idx = buffer.sample_recent(1, self.recency_halflife, generator=gen)
+            else:
+                (bx, by), idx = buffer.sample(1, generator=gen)
             res = self.stm.episode(bx, by, learn=True)
             if self.stm_buffer is not None:
                 buffer.rescore(idx, self.ltm.novelty(res["logits"][-1].detach(), by))
