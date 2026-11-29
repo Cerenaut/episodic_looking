@@ -319,6 +319,20 @@ class TestCLSScheduling(unittest.TestCase):
         for a, b in zip(fresh.model.get_trainable_parameters(), initial.get_trainable_parameters()):
             torch.testing.assert_close(a, b)
 
+    def test_reset_every_n_sleeps(self):
+        cls, _ = self._cls(period=4, repeats=2, reset_on_sleep=True, reset_every=2)
+        first = cls.stm
+        for i in range(10):  # sleeps after exposures 4 and 8: only the second resets
+            cls.observe(torch.rand(1, 49 * 8), torch.tensor([i % 10]))
+            if i == 6:
+                self.assertIs(cls.stm, first)
+        self.assertEqual((cls.ltm.updates, cls.sleeps, cls.resets), (2, 2, 1))
+        self.assertIsNot(cls.stm, first)
+        self.assertEqual(cls.stm.episodes, 4)  # exposures 9 and 10
+        self.assertEqual(cls.stm.episodes + cls.stm_episodes_before, cls.live_episodes)
+        with self.assertRaises(ValueError):
+            self._cls(reset_on_sleep=True, reset_every=0)
+
     def test_own_stm_buffer(self):
         specs = part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long))
         for own in (RingBuffer(3, specs), PriorityBuffer(3, specs, alpha_evict=3, alpha_replay=1)):

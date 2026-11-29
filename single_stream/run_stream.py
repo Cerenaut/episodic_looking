@@ -166,6 +166,8 @@ def build_parser(description=__doc__):
     p.add_argument("--sleep-reset-stm", action="store_true",
                    help="cls: the STM restarts from its initial state after each LTM replay update (a sleep: every "
                         "--replay-period exposures, --replay-steps steps)")
+    p.add_argument("--sleep-reset-stm-every", type=int, default=1,
+                   help="cls, with --sleep-reset-stm: reset after every n-th sleep only (1 = each sleep)")
     p.add_argument("--stm-sparse-init", default="none", choices=["none", "critic", "actor", "both"],
                    help="sparsity-aware init (layers after the masked one scaled by sqrt(H/k), hidden biases 0)")
     p.add_argument("--stm-step-input", action="store_true", help="fraction of the episode remaining as an STM input")
@@ -279,7 +281,8 @@ def build_cls(args, ltm, net, train):
     return CLSModel(ltm, stm, repeats=args.stm_repeats, replay_ratio=args.stm_replay_ratio,
                     learn_live=not args.stm_no_live, block=args.stm_block, stop_p=args.stm_stop_p,
                     patience=args.stm_patience, gain_eps=args.stm_gain_eps, interleave=args.stm_interleave,
-                    reset_on_sleep=args.sleep_reset_stm, stm_factory=stm_factory, stm_delay=args.stm_delay,
+                    reset_on_sleep=args.sleep_reset_stm, reset_every=args.sleep_reset_stm_every, stm_factory=stm_factory,
+                    stm_delay=args.stm_delay,
                     stm_buffer=stm_buffer, side=side)
 
 

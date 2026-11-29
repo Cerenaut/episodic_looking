@@ -560,6 +560,7 @@ class CLSModel(StreamModel):
     3. The LTM's own step (buffer write; every `period` exposures, a replay update of `steps` steps).
     4. `reset_on_sleep` (Dave 5 Nov 2026): after each LTM replay update (a sleep), the STM restarts from its initial
        state (a fresh RLSTM from `stm_factory`), so it never double-counts what the LTM has just consolidated.
+       `reset_every` (Dave 29 Nov 2026): reset only after every n-th sleep (1 = each sleep), so the STM spans n sleeps.
 
     `stm_buffer` (Dave 8 Nov 2026): the STM's own replay buffer (a RingBuffer = FIFO, or a PriorityBuffer), or None
     to replay from the LTM's buffer. Each live sample is written to it while the STM is online, with novelty = the
@@ -583,10 +584,12 @@ class CLSModel(StreamModel):
     """
 
     def __init__(self, ltm, stm, repeats=1, replay_ratio=0.0, learn_live=True, block=0, stop_p=1.0, patience=0,
-                 gain_eps=0.02, interleave=0, reset_on_sleep=False, stm_factory=None, stm_delay=0, stm_buffer=None,
+                 gain_eps=0.02, interleave=0, reset_on_sleep=False, reset_every=1, stm_factory=None, stm_delay=0, stm_buffer=None,
                  side=None):
         if reset_on_sleep and stm_factory is None:
             raise ValueError("reset_on_sleep needs stm_factory")
+        if reset_every < 1:
+            raise ValueError("reset_every must be >= 1")
         self.ltm = ltm
         self.stm = stm
         self.repeats = repeats
@@ -598,6 +601,8 @@ class CLSModel(StreamModel):
         self.gain_eps = gain_eps
         self.interleave = interleave
         self.reset_on_sleep = reset_on_sleep
+        self.reset_every = reset_every
+        self.sleeps = 0
         self.stm_factory = stm_factory
         self.stm_delay = stm_delay
         self.stm_buffer = stm_buffer
@@ -693,7 +698,9 @@ class CLSModel(StreamModel):
                 self._replay(1)
         before = self.ltm.updates
         self.ltm.observe(x, y)
-        if self.reset_on_sleep and self.ltm.updates > before:
+        if self.ltm.updates > before:
+            self.sleeps += 1
+        if self.reset_on_sleep and self.ltm.updates > before and self.sleeps % self.reset_every == 0:
             self.stm_episodes_before += self.stm.episodes
             with side_context(self.side):
                 self.stm = self.stm_factory()
