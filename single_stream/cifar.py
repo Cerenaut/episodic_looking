@@ -146,7 +146,7 @@ def score_paired(records, phases, points=POINTS):
     a cluster is all one label, so a class scored alone mid-cluster rewards answering the current label):
       Memorisation    mean(mem[f], acc[g]);  Generalisation  mean(acc[f], acc[g]);  zero_shot: acc[f] at n = 0
       Protection      worst pooled accuracy on the classes seen before the phase over its checkpoints
-      Retention       pooled accuracy on the seen classes and the pair at the phase's end
+      Retention       pooled accuracy on the seen classes and the pair at the phase's end; reported, not in Overall
       Resilience      Generalisation in the resilience phase
     Each averaged over n, the pair's two classes and the phases; Overall, Overall - worst, rescaled as score_single.
     """
@@ -194,7 +194,7 @@ def score_single(records, phases, points=POINTS):
       Retention       mean over the introductions of the pooled accuracy on the seen classes and the new one at the
                       introduction's end
       Resilience      mean over n in points of acc[new] in the resilience phase
-    Overall = the mean of the five (of those present: _summarise); Overall - worst = their minimum. Pooled =
+    Overall = the mean of the core four (of those present: _summarise); Overall - worst = their minimum. Pooled =
     equal weight per class.
     """
     def pooled(r, classes):
@@ -224,13 +224,15 @@ def score_single(records, phases, points=POINTS):
 
 
 def _summarise(per, res):
-    """Overall and Overall - worst over the core metrics the run has: a stream cut before the resilience phase
-    (--max-exposures; Dave 27 Nov 2026: the RL STM's tuning probes skip it) has no Resilience, and its Overall is the
-    mean of the other four ("core" lists the metrics used)."""
+    """Overall and Overall - worst over the core metrics the run has: Memorisation, Generalisation, Protection and
+    Resilience. Retention is reported but not in Overall (Dave 1 Dec 2026: Resilience replaces it; the world is a
+    series of adaptations to local conditions, so late plasticity counts and end-of-phase recall after sleep barely
+    separates the models). A stream cut before the resilience phase (--max-exposures; Dave 27 Nov 2026: the RL STM's
+    tuning probes skip it) has no Resilience, and its Overall is the mean of the other three ("core" lists the
+    metrics used)."""
     out = {k: float(np.mean(v)) if v else float("nan") for k, v in per.items()}
     out["Resilience"] = float(np.mean(res)) if res else float("nan")
-    names = [k for k in ("Memorisation", "Generalisation", "Protection", "Retention", "Resilience")
-             if not np.isnan(out[k])]
+    names = [k for k in ("Memorisation", "Generalisation", "Protection", "Resilience") if not np.isnan(out[k])]
     core = [out[k] for k in names]
     out["core"] = names
     out["Overall"] = float(np.mean(core)) if core else float("nan")

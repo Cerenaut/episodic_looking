@@ -125,7 +125,7 @@ class TestScore(unittest.TestCase):
         self.assertAlmostEqual(m["Protection"], .1)            # worst pooled accuracy on classes 1, 2
         self.assertAlmostEqual(m["Retention"], (.1 + .1 + .9) / 3)  # the phase's last checkpoint, seen + new
         self.assertAlmostEqual(m["Resilience"], .8)
-        core = [.75, .5, .1, (.1 + .1 + .9) / 3, .8]
+        core = [.75, .5, .1, .8]                              # Retention reported, not in Overall
         self.assertAlmostEqual(m["Overall"], np.mean(core))
         self.assertAlmostEqual(m["Overall - worst"], .1)
         self.assertAlmostEqual(m["rescaled"]["Overall - worst"], -.8)
@@ -136,8 +136,8 @@ class TestScore(unittest.TestCase):
                 for n, m, a in ((0, None, .2), (1, 1.0, .4), (2, .5, .6))]
         m = cifar.score(recs, phases, points=(1, 2))
         self.assertTrue(np.isnan(m["Resilience"]))
-        self.assertEqual(m["core"], ["Memorisation", "Generalisation", "Protection", "Retention"])
-        self.assertAlmostEqual(m["Overall"], np.mean([.75, .5, .85, (.9 + .8 + .6) / 3]))
+        self.assertEqual(m["core"], ["Memorisation", "Generalisation", "Protection"])
+        self.assertAlmostEqual(m["Overall"], np.mean([.75, .5, .85]))
 
     def test_paired_constant_predictor_scores_half(self):
         # pair (5, 6) on opposite sides; seen 1 (side of 5), 2 (side of 6). A model answering the current cluster's
