@@ -96,6 +96,17 @@ class TestSchedule(unittest.TestCase):
                 self.assertTrue(all(r == c for r in runs[:2 * (400 // c)]))
                 starts = self.fine[seg][np.concatenate([[0], np.cumsum(runs)[:-1]])]
                 self.assertTrue((starts[1:] != starts[:-1]).all())
+        # first: the given classes are the first pair (and the resilience pair), the rest from the seed
+        a, b = cifar.fine_of(self.coarse, self.fine, 3), cifar.fine_of(self.coarse, self.fine, 7)
+        for seed in range(4):
+            s = cifar.make_schedule((3, 7), self.fine, self.coarse, self.train, seed, 64, 2, paired=True,
+                                    first=(a[2], b[4]))
+            self.assertEqual(s["pairs"][0], [a[2], b[4]])
+            self.assertEqual(s["phases"][-1]["new"], [a[2], b[4]])
+            self.assertNotIn(a[2], s["pretrain"]); self.assertNotIn(b[4], s["pretrain"])
+            self.assertEqual(sorted(s["order"]["a"]), a); self.assertEqual(sorted(s["order"]["b"]), b)
+        with self.assertRaises(ValueError):
+            cifar.make_schedule((3, 7), self.fine, self.coarse, self.train, 0, 64, 2, paired=True, first=(b[0], a[0]))
         # the single-class mode is unchanged by the option
         self.assertTrue(np.array_equal(self.make()["stream"], cifar.make_schedule(
             (3, 7), self.fine, self.coarse, self.train, 0, 64, 2, paired=False)["stream"]))

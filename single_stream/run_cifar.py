@@ -35,6 +35,8 @@ def parse_args(argv=None):
     p.add_argument("--pretrain-epochs", type=int, default=10, help="epochs of the pre-training classes' stream")
     p.add_argument("--paired", action="store_true",
                    help="introduce the fine classes in pairs (one per side), alternating clusters, no other classes")
+    p.add_argument("--first-pair", default=None,
+                   help="fine classes a,b introduced first (and re-presented for resilience); default: from the seed")
     p.add_argument("--share", type=float, default=0.75, help="the new fine class's share of an introduction")
     p.add_argument("--val-per-class", type=int, default=100, help="validation images cut from each fine class")
     p.add_argument("--eval-split", default="val", choices=("val", "test"),
@@ -61,7 +63,8 @@ def main(argv=None):
     x_file, fine, coarse = data["train"]
     train_idx, val_idx = cifar.validation_split(fine, args.val_per_class, args.split_seed)
     sched = cifar.make_schedule(pair, fine, coarse, train_idx, args.seed, args.cluster_size, args.pretrain_epochs,
-                                args.share, args.paired)
+                                args.share, args.paired,
+                                None if args.first_pair is None else tuple(int(v) for v in args.first_pair.split(",")))
     pretrain_len = sched["phases"][0]["length"]
     args.stm_delay = args.head_delay = pretrain_len  # the STM variants come online when the pre-training ends
     stream = sched.pop("stream")

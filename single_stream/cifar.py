@@ -82,13 +82,25 @@ def _phase(new_idx, by_class, seen, groups_of, c, share, rng):
     return idx[epoch.order]
 
 
-def make_schedule(pair, fine, coarse, train_idx, seed, cluster_size, pretrain_epochs, share=0.75, paired=False):
+def make_schedule(pair, fine, coarse, train_idx, seed, cluster_size, pretrain_epochs, share=0.75, paired=False,
+                  first=None):
     """The run's classes and sample order. fine, coarse: labels of the training file; train_idx: its training split.
     Returns a dict (JSON-able) with 'stream' (np.int64 indices into the training file) and 'phases'. Paired: a phase's
-    'new' is the pair [a_k, b_k] and share is not used."""
+    'new' is the pair [a_k, b_k] and share is not used. first: (fine of side a, fine of side b) introduced first (Dave
+    1 Dec 2026: the remap classes, whose transfer points at the wrong label, must be introduced, scored in the cut
+    window and re-presented in the resilience phase); the other classes' order (pre-training included) from the seed."""
     rng = np.random.default_rng(seed)
     a, b = pair
-    order = {side: [int(f) for f in rng.permutation(fine_of(coarse, fine, c))] for side, c in (("a", a), ("b", b))}
+    if first is None:
+        order = {side: [int(f) for f in rng.permutation(fine_of(coarse, fine, c))] for side, c in (("a", a), ("b", b))}
+    else:
+        order = {}
+        for side, c, f1 in (("a", a, first[0]), ("b", b, first[1])):
+            fs = fine_of(coarse, fine, c)
+            if f1 not in fs:
+                raise ValueError(f"first-pair class {f1} is not a fine class of coarse class {c}")
+            rest = [int(f) for f in rng.permutation([f for f in fs if f != f1])]
+            order[side] = rest[:1] + [int(f1)] + rest[1:]
     pretrain = [order["a"][0], order["b"][0]]
     intros = [f for k in range(1, FINE_PER_COARSE) for f in (order["a"][k], order["b"][k])]
     by_class = {f: train_idx[fine[train_idx] == f] for f in pretrain + intros}
@@ -110,7 +122,8 @@ def make_schedule(pair, fine, coarse, train_idx, seed, cluster_size, pretrain_ep
         stream = np.concatenate(stream).astype(np.int64)
         return {"pair": [int(a), int(b)], "seed": int(seed), "cluster_size": int(cluster_size),
                 "pretrain_epochs": int(pretrain_epochs), "paired": True, "order": order, "pretrain": pretrain,
-                "introductions": intros, "pairs": pairs, "phases": phases, "stream": stream}
+                "introductions": intros, "pairs": pairs, "phases": phases, "stream": stream,
+                "first": None if first is None else [int(f) for f in first]}
     for kind, f in [("intro", f) for f in intros] + [("resilience", intros[0])]:
         others = [g for g in seen if g != f]
         start = int(sum(len(s) for s in stream))
