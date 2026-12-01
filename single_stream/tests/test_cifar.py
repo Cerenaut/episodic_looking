@@ -175,3 +175,55 @@ class TestScore(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRewardTaskStream(unittest.TestCase):
+
+    def setUp(self):
+        self.fine, self.coarse = fake_cifar()
+        self.train, _ = cifar.validation_split(self.fine, 100)
+
+    def test_geometric_clusters(self):
+        rng = np.random.default_rng(0)
+        idx = {5: np.arange(400), 6: np.arange(1000, 1400)}
+        order, ids = cifar.geometric_clusters(idx, 4.0, rng)
+        self.assertEqual(sorted(order.tolist()), sorted(np.concatenate(list(idx.values())).tolist()))
+        self.assertTrue(all((order[ids == k] < 1000).all() or (order[ids == k] >= 1000).all() for k in np.unique(ids)))
+        lengths = np.bincount(ids)
+        self.assertAlmostEqual(lengths.mean(), 4.0, delta=0.5)
+        cls = (order >= 1000)[np.r_[0, np.flatnonzero(np.diff(ids)) + 1]]  # each cluster's class
+        self.assertAlmostEqual(np.mean(cls[1:] == cls[:-1]), 0.5, delta=0.1)
+        # each class keeps its given order
+        self.assertTrue((np.diff(order[order < 1000]) > 0).all())
+
+    def test_schedule_with_cluster_mean(self):
+        kw = dict(paired=True, first=None)
+        base = cifar.make_schedule((3, 7), self.fine, self.coarse, self.train, 0, 64, 2, **kw)
+        s = cifar.make_schedule((3, 7), self.fine, self.coarse, self.train, 0, 64, 2, cluster_mean=4.0, **kw)
+        pre = base["phases"][0]["length"]
+        np.testing.assert_array_equal(s["stream"][:pre], base["stream"][:pre])  # pre-training unchanged
+        self.assertEqual(len(s["stream"]), len(base["stream"]))
+        self.assertTrue((s["clusters"][:pre] == -1).all())
+        for ph_a, ph_b in zip(s["phases"], base["phases"]):
+            self.assertEqual((ph_a["start"], ph_a["length"], ph_a["new"]), (ph_b["start"], ph_b["length"], ph_b["new"]))
+            seg = s["stream"][ph_a["start"]:ph_a["start"] + ph_a["length"]]
+            self.assertEqual(sorted(seg.tolist()),
+                             sorted(base["stream"][ph_b["start"]:ph_b["start"] + ph_b["length"]].tolist()))
+        c = s["clusters"][pre:]
+        self.assertTrue((np.diff(c) >= 0).all())
+        self.assertNotIn("clusters", base)
+        with self.assertRaises(ValueError):
+            cifar.make_schedule((3, 7), self.fine, self.coarse, self.train, 0, 64, 2, cluster_mean=4.0)
+
+    def test_reward_task_metrics(self):
+        phases = [{"kind": "pretrain", "start": 0, "length": 2}, {"kind": "intro", "start": 2, "length": 6}]
+        steps = {"t": [2, 3, 4, 5, 6, 7], "y": [0, 0, 0, 1, 1, 1], "action": [1, 0, 0, 1, 0, 1],
+                 "reward": [0, 1, 0, 0, 0, 1], "draw": [1, 1, 0, 0, 0, 1], "cluster": [0, 0, 0, 1, 1, 1]}
+        m = cifar.reward_task_metrics(steps, phases)["1"]
+        # cluster 0: cold = steps 2, 3 (first reward at 3), warm = 4; cluster 1: all cold until the reward at 7
+        self.assertAlmostEqual(m["cold_acc"], 3 / 5)       # right: 3, 5, 7 of cold 2, 3, 5, 6, 7
+        self.assertAlmostEqual(m["warm_acc"], 1.0)
+        self.assertAlmostEqual(m["reward_rate"], 2 / 6)
+        self.assertAlmostEqual(m["acc"], 4 / 6)
+        # history: .5 at first, label 0 revealed at 2 and 3 -> right at 3, 4; wrong at 5, 6; revealed 1 at 7 -> wrong
+        self.assertAlmostEqual(m["history_acc"], (0.5 + 1 + 1 + 0 + 0 + 0) / 6)

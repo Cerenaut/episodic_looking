@@ -481,6 +481,11 @@ class ReplayOnlyLTM(StreamModel):
             + self.buf_y.numel() * self.buf_y.element_size()
 
 
+def sample_action(logits, gen):
+    """The label drawn from softmax(logits) [1, C], with the generator `gen` (the sparse-reward task's actions)."""
+    return torch.multinomial(F.softmax(logits, dim=1), 1, generator=gen)[:, 0]
+
+
 class BufferedReplayLTM(StreamModel):
     """
     The replay-only LTM with a pluggable buffer (single_stream/buffers.py). Each exposure is offered to the buffer
@@ -527,14 +532,35 @@ class BufferedReplayLTM(StreamModel):
             self.net.eval()
             logits = self.net(x)
         self.buffer.write((x, y), self.novelty(logits, y))
-        self.pending += len(x)
+        self.advance(len(x), (x, y) if self.live else None)
+        return logits.argmax(1)
+
+    def advance(self, n, live=None):
+        """Count n exposures; every `period`, a replay update (a sleep) of `steps` steps."""
+        self.pending += n
         while self.pending >= self.period:
             self.pending -= self.period
             if self.buffer.written == 0:
                 continue  # the gate has stored nothing yet
             for _ in range(self.steps):
-                self._replay_step((x, y) if self.live else None)
-        return logits.argmax(1)
+                self._replay_step(live)
+
+    def observe_reward(self, x, reward_fn, gen):
+        """Sparse-reward task (Dave 1 Dec 2026), one sample: the action is drawn from the softmax of the LTM's output
+        (`gen`); reward_fn(action) -> 1 or 0. The LTM learns only from rewarded outcomes: a rewarded sample is stored
+        with its action as the label; an unrewarded one is not stored. Sleeps keep their period in exposures.
+        Returns (action [1], reward)."""
+        if self.live:
+            raise ValueError("the sparse-reward task has no --replay-live")
+        with torch.no_grad():
+            self.net.eval()
+            logits = self.net(x)
+        a = sample_action(logits, gen)
+        r = reward_fn(int(a[0]))
+        if r:
+            self.buffer.write((x, a), self.novelty(logits, a))
+        self.advance(len(x))
+        return a, r
 
     @torch.no_grad()
     def predict(self, x):
@@ -633,6 +659,10 @@ class CLSModel(StreamModel):
         return self.ltm.updates
 
     def _replay(self, n):
+        if self.unrewarded is not None:
+            for _ in range(n):
+                self._replay_reward_task()
+            return
         buffer = self.ltm.buffer if self.stm_buffer is None else self.stm_buffer
         for _ in range(n):
             if buffer.written == 0:
@@ -709,6 +739,11 @@ class CLSModel(StreamModel):
                 self._replay(1)
         before = self.ltm.updates
         self.ltm.observe(x, y)
+        self._after_ltm(before)
+        return pred
+
+    def _after_ltm(self, before):
+        """Count a sleep if the LTM has just had a replay update; reset the STM after every reset_every-th."""
         if self.ltm.updates > before:
             self.sleeps += 1
         if self.reset_on_sleep and self.ltm.updates > before and self.reset_every and self.sleeps % self.reset_every == 0:
@@ -717,7 +752,6 @@ class CLSModel(StreamModel):
                 self.stm = self.stm_factory()
             self.resets += 1
             self.last_reset = self.exposures
-        return pred
 
     @torch.no_grad()
     def predict(self, x):
@@ -735,4 +769,71 @@ class CLSModel(StreamModel):
 
     def memory_values(self):
         extra = self.stm_buffer.num_values() if self.stm_buffer is not None else 0
+        if self.unrewarded is not None:
+            extra += self.unrewarded.num_values()
         return self.ltm.memory_values() + self.stm.num_values() + extra
+
+    # Sparse-reward task (Dave 1 Dec 2026; single_stream_paper plan.md, "RL task") -----------------------------------
+
+    def enable_reward_task(self, unrewarded, store_p, seed):
+        """unrewarded: a RingBuffer of (image, action) for samples that earned no reward, written with probability
+        store_p; the LTM's buffer holds only rewarded samples (label = the rewarded action). The STM replays from
+        both: the source drawn in proportion to their sizes (uniform over the union when the LTM's buffer is drawn
+        uniformly), an unrewarded sample learnt with zero_for (stm.episode). seed: the store and answer draws."""
+        if self.stm_buffer is not None:
+            raise ValueError("the sparse-reward task replays from the LTM's buffer (no own STM buffer)")
+        self.unrewarded = unrewarded
+        self.store_p = store_p
+        self.task_gen = torch.Generator().manual_seed(seed)
+
+    unrewarded = None
+
+    def _replay_reward_task(self):
+        n_l, n_u = self.ltm.buffer.size, self.unrewarded.size
+        if n_l + n_u == 0:
+            return
+        gen = self.side.gen if self.side is not None else None
+        if torch.rand(1, generator=gen).item() * (n_l + n_u) < n_u:
+            (bx, ba), _ = self.unrewarded.sample(1, generator=gen)
+            self.stm.episode(bx, learn=True, zero_for=ba, generator=self.task_gen)
+        else:
+            if self.recency_halflife is not None:
+                (bx, by), _ = self.ltm.buffer.sample_recent(1, self.recency_halflife, generator=gen)
+            else:
+                (bx, by), _ = self.ltm.buffer.sample(1, generator=gen)
+            self.stm.episode(bx, by, learn=True)
+        self.replay_episodes += 1
+
+    def observe_reward(self, x, reward_fn, gen):
+        """One sample of the sparse-reward task. The action is drawn (`gen`) from the softmax of the biased LTM output
+        (one STM episode, policy mean, no learning); reward_fn(action) -> 1 or 0. Rewarded: the STM thinks on the
+        sample with the action as its label (the adaptive loop of _live, with interleaved replay), and the LTM stores
+        it. Unrewarded: one STM episode learnt with zero_for, the sample kept for STM replay with probability store_p,
+        and the LTM stores nothing. The LTM's sleeps and the STM resets as observe. Returns (action [1], reward)."""
+        if self.unrewarded is None:
+            raise ValueError("call enable_reward_task first")
+        if not self.online:
+            raise ValueError("the sparse-reward task starts when the STM is online (after the dense pre-training)")
+        self.exposures += len(x)
+        with side_context(self.side):
+            with torch.no_grad():
+                logits = self.stm.episode(x)["logits"][-1]
+            a = sample_action(logits, gen)
+            r = reward_fn(int(a[0]))
+            if r:
+                self._live(x, a)
+            else:
+                self.stm.episode(x, learn=True, zero_for=a, generator=self.task_gen)
+                self.live_episodes += 1
+                if torch.rand(1, generator=self.task_gen).item() < self.store_p:
+                    self.unrewarded.write((x, a), torch.zeros(1))
+            self.replay_pending += self.replay_ratio
+            while self.replay_pending >= 1:
+                self.replay_pending -= 1
+                self._replay(1)
+        before = self.ltm.updates
+        if r:
+            self.ltm.buffer.write((x, a), self.ltm.novelty(self.ltm.predict(x), a))
+        self.ltm.advance(len(x))
+        self._after_ltm(before)
+        return a, r

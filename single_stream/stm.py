@@ -125,15 +125,22 @@ class RLSTM:
             bias = bias @ self.bias_basis
         return self.ltm.run(x, bias)
 
-    def episode(self, x, y=None, learn=False, sample=None, defer=False):
+    def episode(self, x, y=None, learn=False, sample=None, defer=False, zero_for=None, generator=None):
         """
-        x: [B, ...] LTM inputs; y: [B] labels (training) or None. learn requires y. sample: draw the bias from the
-        policy (default: in training, or when eval_bias is "sample"). Returns a dict of per-step diagnostics:
+        x: [B, ...] LTM inputs; y: [B] labels (training) or None. learn requires y or zero_for. sample: draw the bias
+        from the policy (default: in training, or when eval_bias is "sample"). Returns a dict of per-step diagnostics:
         logits [T + 1, B, C] (0 = unbiased), values [T, B], bias [T, B, bias_size], and with y: scores [T + 1, B],
         rewards [T, B], returns [T, B].
+
+        zero_for: [B] actions that earned no reward in the stream (sparse-reward task, Dave 1 Dec 2026; B must be 1).
+        Only that outcome is known: the episode's answer is drawn from the softmax of its final logits (`generator`);
+        if it is the unrewarded action, every step's reward is 0 (the floor of the graded scale) and the STM learns
+        from it; otherwise the outcome is unknown and there is no update (result["kept"] False).
         """
-        if learn and y is None:
-            raise ValueError("learning needs the label")
+        if learn and y is None and zero_for is None:
+            raise ValueError("learning needs the label (or zero_for, an unrewarded action)")
+        if zero_for is not None and (y is not None or defer or len(x) != 1):
+            raise ValueError("zero_for: one sample, no label, no deferred update")
         cfg = self.model.config
         if sample is None:
             sample = learn or cfg.eval_bias == MnistModel.EVAL_BIAS_SAMPLE
@@ -181,12 +188,21 @@ class RLSTM:
 
         result = {"logits": torch.stack(logits), "values": torch.stack(values).detach(), "bias": torch.stack(biases),
                   "actions": torch.stack(samples), "active_actor": active_a, "active_critic": active_c}
-        if y is None:
+        if zero_for is not None:
+            answer = torch.multinomial(torch.softmax(logits[-1], dim=1), 1, generator=generator)[:, 0]
+            result["kept"] = bool(answer[0] == zero_for[0])
+            if not result["kept"]:
+                return result
+            rewards = torch.zeros(T, B)
+            returns = self.model.returns(rewards, result["values"])
+            result.update({"rewards": rewards, "returns": returns})
+        elif y is None:
             return result
-        scores = [self.model.step_score(lg, y) for lg in logits]
-        rewards = self.model.episode_rewards(scores, result["logits"].argmax(2))
-        returns = self.model.returns(rewards, result["values"])
-        result.update({"scores": torch.stack(scores), "rewards": rewards, "returns": returns})
+        else:
+            scores = [self.model.step_score(lg, y) for lg in logits]
+            rewards = self.model.episode_rewards(scores, result["logits"].argmax(2))
+            returns = self.model.returns(rewards, result["values"])
+            result.update({"scores": torch.stack(scores), "rewards": rewards, "returns": returns})
         if learn and defer:
             result["deferred"] = (inputs, windows, contexts, samples, log_p_old, returns.detach())
             if active_a[0] is not None:

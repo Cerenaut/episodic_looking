@@ -43,7 +43,22 @@ def parse_args(argv=None):
                    help="val: the validation images (selection, the development pair); test: the test set")
     p.add_argument("--points", default=",".join(map(str, cifar.POINTS)), help="the new class's exposures to score at")
     p.add_argument("--check-every", type=int, default=64, help="extra checkpoints every this many phase exposures")
-    return p.parse_args(argv)
+    g = p.add_argument_group("sparse-reward task (Dave 1 Dec 2026; single_stream_paper plan.md, \"RL task\")")
+    g.add_argument("--reward-p", type=float, default=None,
+                   help="the task on: after the dense pre-training, a right answer is rewarded (+1) with this "
+                        "probability, otherwise nothing; the answer is drawn from the model's output softmax")
+    g.add_argument("--cluster-mean", type=float, default=4.0,
+                   help="mean geometric cluster length in the pair phases (needs --paired)")
+    g.add_argument("--store-unrewarded", type=float, default=0.125,
+                   help="cls: probability an unrewarded sample is kept for STM replay")
+    g.add_argument("--unrewarded-capacity", type=int, default=500, help="cls: the unrewarded samples' FIFO size")
+    args = p.parse_args(argv)
+    if args.reward_p is not None:
+        if not args.paired:
+            p.error("--reward-p needs --paired")
+        if args.model not in ("buffered", "cls"):
+            p.error("--reward-p is implemented for --model buffered and cls")
+    return args
 
 
 def main(argv=None):
@@ -64,11 +79,21 @@ def main(argv=None):
     train_idx, val_idx = cifar.validation_split(fine, args.val_per_class, args.split_seed)
     sched = cifar.make_schedule(pair, fine, coarse, train_idx, args.seed, args.cluster_size, args.pretrain_epochs,
                                 args.share, args.paired,
-                                None if args.first_pair is None else tuple(int(v) for v in args.first_pair.split(",")))
+                                None if args.first_pair is None else tuple(int(v) for v in args.first_pair.split(",")),
+                                args.cluster_mean if args.reward_p is not None else None)
+    task = args.reward_p is not None
     pretrain_len = sched["phases"][0]["length"]
     args.stm_delay = args.head_delay = pretrain_len  # the STM variants come online when the pre-training ends
     stream = sched.pop("stream")
     np.save(os.path.join(args.out, "stream.npy"), stream)
+    if task:
+        clusters = sched.pop("clusters")
+        np.save(os.path.join(args.out, "clusters.npy"), clusters)
+        # whether a right answer at each stream position is rewarded: fixed per seed, the same for every model
+        draws = np.random.default_rng([args.seed, 1]).random(len(stream)) < args.reward_p
+        np.save(os.path.join(args.out, "reward_draws.npy"), draws)
+        act_gen = torch.Generator().manual_seed(20_000 + args.seed)  # the answers drawn from the output softmax
+        steps = {k: [] for k in ("t", "fine", "y", "action", "reward", "draw", "cluster")}
     sched["stream_sha256"] = cifar.stream_hash(stream)
     with open(os.path.join(args.out, "schedule.json"), "w") as f:
         json.dump(sched, f, indent=1)
@@ -92,6 +117,10 @@ def main(argv=None):
     evals = StreamDataset(x_ev, cifar.label(c_ev, pair), f_ev, 2, "eval")
     train = StreamDataset(x_tr, y_tr, fine[tr_rows], 2, "train")
     model = build_model(args, train, (pre.num_tokens, pre.channels))
+    if task and args.model == "cls":
+        from single_stream.buffers import RingBuffer, part_specs
+        model.enable_reward_task(RingBuffer(args.unrewarded_capacity, part_specs(train.x[:1], train.y[:1]),
+                                            seed=args.seed + 2), args.store_unrewarded, 30_000 + args.seed)
     log(f"pair {pair} ({data['coarse_names'][pair[0]]} vs {data['coarse_names'][pair[1]]})  seed {args.seed}  "
         f"c {args.cluster_size}  order {sched['order']}  stream {len(stream)} (pre-training {pretrain_len})  "
         f"eval {args.eval_split} {len(evals)}  sha256 {sched['stream_sha256'][:12]}  memory {model.memory_values() / 1e6:.2f}M")
@@ -149,7 +178,15 @@ def main(argv=None):
         for j, idx in enumerate(seg):
             r = row_of[int(idx)]
             t0 = time.perf_counter()
-            pred = model.observe(x_tr[r:r + 1], y_tr[r:r + 1])
+            if task and ph["kind"] != "pretrain":
+                pos, yy = ph["start"] + j, int(y_tr[r])
+                a, rew = model.observe_reward(x_tr[r:r + 1], lambda act: int(act == yy and draws[pos]), act_gen)
+                pred = a
+                for k, v in (("t", pos), ("fine", int(fine[idx])), ("y", yy), ("action", int(a[0])),
+                             ("reward", rew), ("draw", bool(draws[pos])), ("cluster", int(clusters[pos]))):
+                    steps[k].append(v)
+            else:
+                pred = model.observe(x_tr[r:r + 1], y_tr[r:r + 1])
             train_time += time.perf_counter() - t0
             online_correct += int(pred[0] == y_tr[r])
             t += 1
@@ -177,6 +214,10 @@ def main(argv=None):
     summary = {"metrics": cifar.score(records, sched["phases"], points), "stream_sha256": sched["stream_sha256"],
                "exposures": t, "train_time": train_time, "eval_time": eval_time,
                "ms_per_step": 1000 * train_time / max(t, 1)}
+    if task:
+        np.savez(os.path.join(args.out, "steps.npz"), **{k: np.array(v) for k, v in steps.items()})
+        summary["reward_task"] = cifar.reward_task_metrics(steps, sched["phases"])
+        log("reward task " + json.dumps({k: round(v, 4) for k, v in summary["reward_task"]["intro_mean"].items()}))
     with open(os.path.join(args.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     log("metrics " + json.dumps({k: round(v, 4) for k, v in summary["metrics"].items() if isinstance(v, float)}))

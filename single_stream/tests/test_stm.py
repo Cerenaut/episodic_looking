@@ -651,3 +651,85 @@ class TestMomentumActive(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRewardTask(unittest.TestCase):
+    """The sparse-reward task (Dave 1 Dec 2026): reward-only LTM storage, zero-return STM episodes, unrewarded store."""
+
+    X = 49 * 8
+
+    def _ltm(self, net, period=4):
+        buffer = PriorityBuffer(50, part_specs(torch.rand(1, self.X), torch.zeros(1, dtype=torch.long)))
+        return BufferedReplayLTM(net, lr=0.01, buffer=buffer, batch=4, period=period)
+
+    def test_ltm_stores_only_rewarded_and_keeps_its_sleep_period(self):
+        net, _ = make_stm()
+        ltm = self._ltm(net)
+        gen = torch.Generator().manual_seed(0)
+        rewards = [1, 0, 0, 1, 0, 0, 0, 0]
+        for r in rewards:
+            a, got = ltm.observe_reward(torch.rand(1, self.X), lambda act, r=r: r, gen)
+            self.assertEqual(got, r)
+        self.assertEqual(ltm.buffer.written, 2)
+        self.assertEqual(ltm.updates, 2 * ltm.steps)  # sleeps after exposures 4 and 8, rewarded or not
+
+    def test_stored_label_is_the_rewarded_action(self):
+        net, _ = make_stm()
+        ltm = self._ltm(net)
+        gen = torch.Generator().manual_seed(1)
+        a, _ = ltm.observe_reward(torch.rand(1, self.X), lambda act: 1, gen)
+        (_, by), _ = ltm.buffer.sample(1)
+        self.assertEqual(int(by[0]), int(a[0]))
+
+    def test_zero_for_updates_only_when_the_answer_repeats(self):
+        torch.manual_seed(0)
+        net, stm = make_stm(steps=2, history=2)
+        x = torch.rand(1, self.X)
+        kept = skipped = 0
+        for s in range(40):
+            before = [p.detach().clone() for p in stm.model.get_trainable_parameters()]
+            res = stm.episode(x, learn=True, zero_for=torch.tensor([3]), generator=torch.Generator().manual_seed(s))
+            moved = any(not torch.equal(b, p) for b, p in zip(before, stm.model.get_trainable_parameters()))
+            self.assertEqual(moved, res["kept"])
+            if res["kept"]:
+                kept += 1
+                torch.testing.assert_close(res["rewards"], torch.zeros(2, 1))
+            else:
+                skipped += 1
+        self.assertGreater(skipped, 0)  # 10 classes: the drawn answer is mostly not 3
+
+    def test_zero_for_needs_one_unlabelled_sample(self):
+        _, stm = make_stm()
+        with self.assertRaises(ValueError):
+            stm.episode(torch.rand(2, self.X), learn=True, zero_for=torch.tensor([0, 1]))
+        with self.assertRaises(ValueError):
+            stm.episode(torch.rand(1, self.X), torch.tensor([0]), learn=True, zero_for=torch.tensor([0]))
+
+    def test_cls_reward_task(self):
+        net, stm = make_stm(steps=2, history=2)
+        ltm = self._ltm(net, period=4)
+        cls = CLSModel(ltm, stm, repeats=2, interleave=1)
+        ring = RingBuffer(20, part_specs(torch.rand(1, self.X), torch.zeros(1, dtype=torch.long)), seed=0)
+        cls.enable_reward_task(ring, store_p=1.0, seed=0)
+        gen = torch.Generator().manual_seed(0)
+        rewards = [0, 1, 0, 0, 1, 0, 0, 0]
+        for r in rewards:
+            cls.observe_reward(torch.rand(1, self.X), lambda act, r=r: r, gen)
+        self.assertEqual(ltm.buffer.written, 2)   # the LTM stores only the rewarded samples
+        self.assertEqual(ring.written, 6)          # store_p 1: every unrewarded one kept for the STM
+        self.assertEqual(cls.ltm.updates, 2 * ltm.steps)
+        # rewarded: 2 live repeats each, with 1 interleaved replay between them; unrewarded: one episode each
+        self.assertEqual(cls.live_episodes, 2 * 2 + 6)
+        self.assertEqual(cls.replay_episodes, 2)
+
+    def test_cls_store_p_zero_keeps_nothing_and_replay_uses_ltm_buffer(self):
+        net, stm = make_stm(steps=2, history=2)
+        cls = CLSModel(self._ltm(net), stm, repeats=2, interleave=2)
+        ring = RingBuffer(20, part_specs(torch.rand(1, self.X), torch.zeros(1, dtype=torch.long)), seed=0)
+        cls.enable_reward_task(ring, store_p=0.0, seed=0)
+        gen = torch.Generator().manual_seed(0)
+        for r in [1, 0, 1]:
+            cls.observe_reward(torch.rand(1, self.X), lambda act, r=r: r, gen)
+        self.assertEqual(ring.written, 0)
+        # the first rewarded sample thinks with both stores empty (its replays are skipped); the second has 2
+        self.assertEqual(cls.replay_episodes, 2)

@@ -82,13 +82,37 @@ def _phase(new_idx, by_class, seen, groups_of, c, share, rng):
     return idx[epoch.order]
 
 
+def geometric_clusters(idx_by_class, mean, rng):
+    """The sparse-reward task's phase order (Dave 1 Dec 2026): clusters of one fine class with geometric lengths
+    (mean `mean`, at least 1), each cluster's class drawn in proportion to its images not yet shown (so the next
+    cluster's label repeats about half the time and both classes run out together); every image once. idx_by_class:
+    {fine: its indices, already in their shown order}. Returns (order, cluster id per sample)."""
+    pools = {f: list(v) for f, v in idx_by_class.items()}
+    order, ids, k = [], [], 0
+    while any(pools.values()):
+        fs = [f for f in pools if pools[f]]
+        w = np.array([len(pools[f]) for f in fs], dtype=float)
+        f = fs[int(rng.choice(len(fs), p=w / w.sum()))]
+        n = min(int(rng.geometric(1.0 / mean)), len(pools[f]))
+        order.extend(pools[f][:n])
+        del pools[f][:n]
+        ids.extend([k] * n)
+        k += 1
+    return np.array(order, dtype=np.int64), np.array(ids, dtype=np.int64)
+
+
 def make_schedule(pair, fine, coarse, train_idx, seed, cluster_size, pretrain_epochs, share=0.75, paired=False,
-                  first=None):
+                  first=None, cluster_mean=None):
     """The run's classes and sample order. fine, coarse: labels of the training file; train_idx: its training split.
     Returns a dict (JSON-able) with 'stream' (np.int64 indices into the training file) and 'phases'. Paired: a phase's
     'new' is the pair [a_k, b_k] and share is not used. first: (fine of side a, fine of side b) introduced first (Dave
     1 Dec 2026: the remap classes, whose transfer points at the wrong label, must be introduced, scored in the cut
-    window and re-presented in the resilience phase); the other classes' order (pre-training included) from the seed."""
+    window and re-presented in the resilience phase); the other classes' order (pre-training included) from the seed.
+    cluster_mean (paired only; the sparse-reward task): the pair phases use geometric_clusters with this mean instead
+    of alternating clusters of c (the pre-training is unchanged); the result then has 'clusters', a cluster id per
+    stream sample (-1 in the pre-training)."""
+    if cluster_mean is not None and not paired:
+        raise ValueError("cluster_mean needs paired introductions")
     rng = np.random.default_rng(seed)
     a, b = pair
     if first is None:
@@ -114,16 +138,28 @@ def make_schedule(pair, fine, coarse, train_idx, seed, cluster_size, pretrain_ep
     seen = list(pretrain)
     if paired:
         pairs = [[order["a"][k], order["b"][k]] for k in range(1, FINE_PER_COARSE)]
+        clusters = [np.full(sum(len(s) for s in stream), -1, dtype=np.int64)] if cluster_mean is not None else None
+        n_clusters = 0
         for kind, pr in [("intro", pr) for pr in pairs] + [("resilience", pairs[0])]:
-            idx = np.concatenate([by_class[f] for f in pr])
             start = int(sum(len(s) for s in stream))
-            stream.append(idx[ClusteredStream(fine[idx], cluster_size, rng).epoch().order])
+            if cluster_mean is None:
+                idx = np.concatenate([by_class[f] for f in pr])
+                stream.append(idx[ClusteredStream(fine[idx], cluster_size, rng).epoch().order])
+            else:
+                seg, ids = geometric_clusters({f: rng.permutation(by_class[f]) for f in pr}, cluster_mean, rng)
+                stream.append(seg)
+                clusters.append(ids + n_clusters)
+                n_clusters += int(ids.max()) + 1
             phases.append({"kind": kind, "new": [int(f) for f in pr], "start": start, "length": len(stream[-1])})
         stream = np.concatenate(stream).astype(np.int64)
-        return {"pair": [int(a), int(b)], "seed": int(seed), "cluster_size": int(cluster_size),
-                "pretrain_epochs": int(pretrain_epochs), "paired": True, "order": order, "pretrain": pretrain,
-                "introductions": intros, "pairs": pairs, "phases": phases, "stream": stream,
-                "first": None if first is None else [int(f) for f in first]}
+        out = {"pair": [int(a), int(b)], "seed": int(seed), "cluster_size": int(cluster_size),
+               "pretrain_epochs": int(pretrain_epochs), "paired": True, "order": order, "pretrain": pretrain,
+               "introductions": intros, "pairs": pairs, "phases": phases, "stream": stream,
+               "first": None if first is None else [int(f) for f in first]}
+        if cluster_mean is not None:
+            out["cluster_mean"] = float(cluster_mean)
+            out["clusters"] = np.concatenate(clusters)
+        return out
     for kind, f in [("intro", f) for f in intros] + [("resilience", intros[0])]:
         others = [g for g in seen if g != f]
         start = int(sum(len(s) for s in stream))
@@ -252,4 +288,60 @@ def _summarise(per, res):
     out["Overall - worst"] = float(np.min(core)) if core else float("nan")
     out["rescaled"] = {k: 2 * out[k] - 1 for k in ("Memorisation", "Generalisation", "Protection", "Retention",
                                                     "Resilience", "Overall", "Overall - worst")}
+    return out
+
+
+
+def _cold(group, rewarded):
+    """Cold steps: within each run of equal `group` values, the steps up to and including the first rewarded one."""
+    cold = np.zeros(len(group), dtype=bool)
+    seen = False
+    for i in range(len(group)):
+        if i == 0 or group[i] != group[i - 1]:
+            seen = False
+        cold[i] = not seen
+        seen = seen or bool(rewarded[i])
+    return cold
+
+
+def reward_task_metrics(steps, phases):
+    """
+    The sparse-reward task's stream metrics (Dave 1 Dec 2026), per phase and averaged over the intro phases. steps:
+    {t, y, action, reward, draw, cluster} arrays over the reward-task samples (t = stream position; draw = whether a
+    right answer there is rewarded). A cluster's cold steps are those up to and including its first rewarded step
+    (the agent answers before the reward arrives); the rest are warm. Clusters are the generated ones (two in a row
+    of the same fine class look like one to the agent); label runs (maximal runs of one label) are scored the same way.
+      reward_rate   rewards per step
+      acc           right answers (rewarded or not)
+      cold_acc      acc on cold steps: the headline, labelling a new cluster before any reward
+      warm_acc      acc on warm steps
+      cold_run_acc  cold_acc over label runs
+      history_acc   reference: an image-blind agent that repeats the last label revealed to it, where the label is
+                    revealed at every step whose draw allows it, right or wrong (as a +-1 reward would). Under +1-only
+                    reward it is an upper bound for history alone (plan.md: 1 - .5 / (1 + p(m - 1)) for long phases)
+    """
+    t, y, a, r, d, c = (np.asarray(steps[k]) for k in ("t", "y", "action", "reward", "draw", "cluster"))
+    keys = ("reward_rate", "acc", "cold_acc", "warm_acc", "cold_frac", "cold_run_acc", "history_acc")
+    f = lambda v: float(np.mean(v)) if len(v) else float("nan")
+    out = {}
+    for i, ph in enumerate(phases):
+        if ph["kind"] == "pretrain":
+            continue
+        m = (t >= ph["start"]) & (t < ph["start"] + ph["length"])
+        if not m.any():
+            continue
+        yy, aa, rr, dd, cc = y[m], a[m], r[m], d[m], c[m]
+        right = aa == yy
+        runs = np.concatenate([[0], np.cumsum(yy[1:] != yy[:-1])])
+        cold, cold_run = _cold(cc, rr), _cold(runs, rr)
+        last, hist = -1, []
+        for k in range(len(yy)):
+            hist.append(last == yy[k] if last >= 0 else 0.5)
+            if dd[k]:
+                last = int(yy[k])
+        out[str(i)] = {"kind": ph["kind"], "steps": int(m.sum()), "reward_rate": f(rr), "acc": f(right),
+                       "cold_acc": f(right[cold]), "warm_acc": f(right[~cold]), "cold_frac": f(cold),
+                       "cold_run_acc": f(right[cold_run]), "history_acc": f(np.array(hist, dtype=float))}
+    intro = [v for v in out.values() if v["kind"] == "intro"]
+    out["intro_mean"] = {k: float(np.nanmean([v[k] for v in intro])) for k in keys} if intro else {}
     return out
