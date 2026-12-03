@@ -229,6 +229,12 @@ def main(argv=None):
     summary = {"metrics": cifar.score(records, sched["phases"], points), "stream_sha256": sched["stream_sha256"],
                "exposures": t, "train_time": train_time, "eval_time": eval_time,
                "ms_per_step": 1000 * train_time / max(t, 1)}
+    if hasattr(model, "record_utilisation") and model.online:
+        model.record_utilisation()  # the last STM's lifetime
+        if model.util_history:
+            summary["stm_utilisation"] = {k: float(np.mean([h[k] for h in model.util_history]))
+                                          for k in model.util_history[0]}
+            summary["stm_utilisation"]["lifetimes"] = len(model.util_history)
     if task:
         np.savez(os.path.join(args.out, "steps.npz"), **{k: np.array(v) for k, v in steps.items()})
         summary["reward_task"] = cifar.reward_task_metrics(steps, sched["phases"])

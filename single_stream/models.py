@@ -688,6 +688,7 @@ class CLSModel(StreamModel):
         self.resets = 0
         self.stm_episodes_before = 0  # learning episodes of STMs discarded by resets
         self.trace = None
+        self.util_history = []  # record_utilisation, one per STM lifetime
         self.last_reset = 0  # exposure count at the last STM reset (diagnostics)
 
     @property
@@ -782,11 +783,22 @@ class CLSModel(StreamModel):
         self._after_ltm(before)
         return pred
 
+    def record_utilisation(self):
+        """Diagnostics (Dave 3 Dec 2026, clique diversity): the current STM's cell usage over its lifetime (actor and
+        critic encoders: fraction of cells ever in a clique, normalised usage entropy), appended to util_history."""
+        m = self.stm.model
+        if m.config.encoder_sparsity > 0 and self.stm.episodes > 0:
+            rec = {}
+            for name, net in (("actor", m.model_actor), ("critic", m.model_critic)):
+                rec.update({f"{name}_{k}": v for k, v in net.utilisation().items()})
+            self.util_history.append(rec)
+
     def _after_ltm(self, before):
         """Count a sleep if the LTM has just had a replay update; reset the STM after every reset_every-th."""
         if self.ltm.updates > before:
             self.sleeps += 1
         if self.reset_on_sleep and self.ltm.updates > before and self.reset_every and self.sleeps % self.reset_every == 0:
+            self.record_utilisation()
             self.stm_episodes_before += self.stm.episodes
             with side_context(self.side):
                 self.stm = self.stm_factory()
