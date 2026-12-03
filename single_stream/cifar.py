@@ -203,12 +203,18 @@ def score_paired(records, phases, points=POINTS, every=64):
     pair terms over the phase's regular checkpoints (every `every` phase exposures, and its last) instead of the
     points, for each class once it has been shown (n > 0); "Overall (whole phase)" is the mean of those two,
     Protection and Resilience (Resilience as before; reported alongside, not replacing, Overall).
+    Breakdown by pair (Dave 3 Dec 2026: the remap pair is the headline; overall and pairs are presented separately):
+    "by_phase" gives each intro phase's terms (standard and whole-phase Memorisation and Generalisation, Protection);
+    "First pair" is the first intro phase (the remap pair when the run sets --first-pair; also the resilience pair),
+    with its whole-phase Memorisation and Generalisation, Protection, the run's Resilience and their mean ("First pair:
+    Overall (whole phase)"); "Other pairs" the same over the remaining intro phases (no Resilience).
     """
     def pooled(r, classes):
         return float(np.mean([r["acc"][str(f)] for f in classes])) if classes else float("nan")
 
     per = {"Memorisation": [], "Generalisation": [], "zero_shot": [], "Protection": [], "Retention": []}
     whole = {"Memorisation (whole phase)": [], "Generalisation (whole phase)": []}
+    intro_index = []
     res = []
     for i, ph in enumerate(phases):
         rs = [r for r in records if r["phase"] == i]
@@ -227,6 +233,7 @@ def score_paired(records, phases, points=POINTS, every=64):
         if ph["kind"] != "resilience":
             whole["Memorisation (whole phase)"].append(np.mean(wm) if wm else np.nan)
             whole["Generalisation (whole phase)"].append(np.mean(wg) if wg else np.nan)
+            intro_index.append(i)
         mem, gen, zero = [], [], []
         for f, g in (ph["new"], ph["new"][::-1]):
             f, g = str(f), str(g)
@@ -254,6 +261,27 @@ def score_paired(records, phases, points=POINTS, every=64):
              out["Resilience"]]
     parts = [x for x in parts if not np.isnan(x)]
     out["Overall (whole phase)"] = float(np.mean(parts)) if parts else float("nan")
+    keys = ("Memorisation", "Generalisation", "Protection")
+    by = {}
+    for j, i in enumerate(intro_index):
+        by[str(i)] = {k: float(per[k][j]) for k in keys}
+        by[str(i)].update({k: float(whole[k][j]) for k in whole})
+    out["by_phase"] = by
+    first = by[str(intro_index[0])] if intro_index else None
+    if first is not None:
+        fp = {"Memorisation (whole phase)": first["Memorisation (whole phase)"],
+              "Generalisation (whole phase)": first["Generalisation (whole phase)"],
+              "Protection": first["Protection"], "Resilience": out["Resilience"]}
+        vals = [v for v in fp.values() if not np.isnan(v)]
+        fp["Overall (whole phase)"] = float(np.mean(vals)) if vals else float("nan")
+        fp.update({"Memorisation": first["Memorisation"], "Generalisation": first["Generalisation"]})
+        out["First pair"] = fp
+        rest = [by[str(i)] for i in intro_index[1:]]
+        if rest:
+            op = {k: float(np.nanmean([r[k] for r in rest])) for k in rest[0]}
+            op["Overall (whole phase)"] = float(np.nanmean([op["Memorisation (whole phase)"],
+                                                            op["Generalisation (whole phase)"], op["Protection"]]))
+            out["Other pairs"] = op
     return out
 
 

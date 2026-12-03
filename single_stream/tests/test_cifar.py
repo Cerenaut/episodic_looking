@@ -189,6 +189,28 @@ class TestScore(unittest.TestCase):
         self.assertAlmostEqual(m["Generalisation"], .5)                # n = 1: the early checkpoint only
         self.assertAlmostEqual(m["Generalisation (whole phase)"], 1.0)  # checkpoints at 64 and 128
         self.assertAlmostEqual(m["Memorisation (whole phase)"], 1.0)
+        self.assertAlmostEqual(m["First pair"]["Generalisation (whole phase)"], 1.0)
+        self.assertAlmostEqual(m["by_phase"]["1"]["Generalisation"], .5)
+        self.assertNotIn("Other pairs", m)  # a single intro phase
+
+    def test_first_and_other_pairs(self):
+        phases = [{"kind": "pretrain", "new": None}, {"kind": "intro", "new": [5, 6]}, {"kind": "intro", "new": [7, 8]},
+                  {"kind": "resilience", "new": [5, 6]}]
+
+        def rec(phase, new, t_phase, n, a, seen):
+            acc = {str(f): 1.0 for f in (1, 2, 5, 6, 7, 8)}
+            acc.update({str(f): a for f in new})
+            return {"phase": phase, "t_phase": t_phase, "n": {str(f): n for f in new}, "seen": seen,
+                    "mem": {str(f): (a if n else None) for f in new}, "acc": acc}
+
+        recs = [rec(1, (5, 6), 0, 0, .2, [1, 2]), rec(1, (5, 6), 64, 1, .2, [1, 2]),
+                rec(2, (7, 8), 0, 0, .8, [1, 2, 5, 6]), rec(2, (7, 8), 64, 1, .8, [1, 2, 5, 6]),
+                rec(3, (5, 6), 0, 0, .4, [1, 2, 5, 6, 7, 8]), rec(3, (5, 6), 64, 1, .4, [1, 2, 5, 6, 7, 8])]
+        m = cifar.score(recs, phases, points=(1,))
+        self.assertAlmostEqual(m["First pair"]["Generalisation (whole phase)"], .2)
+        self.assertAlmostEqual(m["Other pairs"]["Generalisation (whole phase)"], .8)
+        self.assertAlmostEqual(m["First pair"]["Resilience"], .4)
+        self.assertAlmostEqual(m["First pair"]["Overall (whole phase)"], np.mean([.2, .2, 1.0, .4]))
 
 
 if __name__ == "__main__":
