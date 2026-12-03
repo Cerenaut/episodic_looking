@@ -126,7 +126,8 @@ def main(argv=None):
     model = build_model(args, train, (pre.num_tokens, pre.channels))
     if task and args.model == "cls":
         from single_stream.buffers import RingBuffer, part_specs
-        model.enable_reward_task(RingBuffer(args.unrewarded_capacity, part_specs(train.x[:1], train.y[:1]),
+        extra = (train.x[:1],) if args.stm_context_images else ()  # the paired STM stores each sample's predecessor
+        model.enable_reward_task(RingBuffer(args.unrewarded_capacity, part_specs(train.x[:1], train.y[:1], *extra),
                                             seed=args.seed + 2), args.store_unrewarded, 30_000 + args.seed)
     if task and args.trace_window > 0:
         from single_stream.models import EligibilityTrace
@@ -139,6 +140,32 @@ def main(argv=None):
     log(f"pair {pair} ({data['coarse_names'][pair[0]]} vs {data['coarse_names'][pair[1]]})  seed {args.seed}  "
         f"c {args.cluster_size}  order {sched['order']}  stream {len(stream)} (pre-training {pretrain_len})  "
         f"eval {args.eval_split} {len(evals)}  sha256 {sched['stream_sha256'][:12]}  memory {model.memory_values() / 1e6:.2f}M")
+
+    paired = args.model == "cls" and args.stm_context_images
+    if paired:
+        # Dave 4 Dec 2026: correlation is real in this world, so a test image is paired with a partner as the stream
+        # would pair it: the same fine class with probability q (the stream's rate of consecutive same-class samples
+        # after the pre-training), otherwise an image of a fine class with the other label. Fixed per run.
+        post = stream[pretrain_len:] if len(stream) > pretrain_len else stream
+        q = float(np.mean(fine[post[1:]] == fine[post[:-1]]))
+        prng = np.random.default_rng([args.seed, 3])
+        lab = evals.y.numpy()
+        partner = np.empty(len(f_ev), dtype=np.int64)
+        for i in range(len(f_ev)):
+            same = np.flatnonzero((f_ev == f_ev[i]) & (np.arange(len(f_ev)) != i))
+            other = np.flatnonzero(lab != lab[i])
+            partner[i] = prng.choice(same) if prng.random() < q else prng.choice(other)
+        np.save(os.path.join(args.out, "eval_partners.npy"), partner)
+        log(f"paired STM: eval partners same class with q = {q:.3f} (stream rate)")
+        x_partner = evals.x[torch.from_numpy(partner)]
+
+    def eval_main():
+        if not paired:
+            return metrics.evaluate_variants(model, evals)["main"]
+        out = []
+        for i in range(0, len(evals), 2000):
+            out.append(model.predict_variants(evals.x[i:i + 2000], x_partner[i:i + 2000])["stm"].argmax(1).numpy())
+        return np.concatenate(out)
 
     ev_file = open(os.path.join(args.out, "evals.jsonl"), "w")
     records = []
@@ -154,6 +181,7 @@ def main(argv=None):
         new = ph["new"]
         news = new if isinstance(new, list) else [] if new is None else [new]
         shown = {f: [] for f in news}  # rows of each new class's images shown so far in this phase
+        shown_prev = {f: [] for f in news}  # and of the stream sample before each (the paired STM's context)
         ns = {f: 0 for f in news}
         online_correct = 0
 
@@ -161,12 +189,13 @@ def main(argv=None):
             nonlocal eval_time
             t0 = time.perf_counter()
             with rng_neutral():
-                p = metrics.evaluate_variants(model, evals)["main"]
+                p = eval_main()
                 mems = {}
                 for f in news:
                     if shown[f]:
                         rows = torch.tensor(shown[f])
-                        mems[f] = float((model.predict(x_tr[rows]).argmax(1) == y_tr[rows]).float().mean())
+                        kw = {"prev": x_tr[torch.tensor(shown_prev[f])]} if paired else {}
+                        mems[f] = float((model.predict(x_tr[rows], **kw).argmax(1) == y_tr[rows]).float().mean())
                     else:
                         mems[f] = None
                 # the LTM's own answer (no STM or head): does the LTM itself come to separate look-alike classes?
@@ -210,6 +239,8 @@ def main(argv=None):
             if f in ns:
                 ns[f] += 1
                 shown[f].append(r)
+                pos = ph["start"] + j
+                shown_prev[f].append(row_of[int(stream[pos - 1])] if pos > 0 else r)
                 hit = ns[f] in points
             if hit or (j + 1) % args.check_every == 0 or j + 1 == len(seg):
                 if ph["kind"] == "pretrain" and j + 1 < len(seg) and (j + 1) % (args.check_every * 8):

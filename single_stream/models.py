@@ -546,8 +546,17 @@ class BufferedReplayLTM(StreamModel):
     def novelty(logits, y):
         return 1.0 - F.softmax(logits, dim=1).gather(1, y[:, None]).squeeze(1)
 
+    store_prev = False  # paired STM (Dave 4 Dec 2026): the buffer also stores each sample's predecessor (part 3)
+    prev = None         # set by the owner before observe: the current sample's predecessor
+
+    def _parts(self, x, y, prev=None):
+        if not self.store_prev:
+            return (x, y)
+        return (x, y, prev if prev is not None else (self.prev if self.prev is not None else x))
+
     def _replay_step(self, live=None):
-        (bx, by), idx = self.buffer.sample(self.batch)
+        parts, idx = self.buffer.sample(self.batch)
+        bx, by = parts[0], parts[1]
         self.net.train()
         if live is not None:
             bx, by = torch.cat([live[0], bx]), torch.cat([live[1], by])
@@ -566,7 +575,7 @@ class BufferedReplayLTM(StreamModel):
         with torch.no_grad():
             self.net.eval()
             logits = self.net(x)
-        self.buffer.write((x, y), self.novelty(logits, y))
+        self.buffer.write(self._parts(x, y), self.novelty(logits, y))
         self.advance(len(x), (x, y) if self.live else None)
         return logits.argmax(1)
 
@@ -710,43 +719,44 @@ class CLSModel(StreamModel):
                 return
             gen = self.side.gen if self.side is not None and self.stm_buffer is None else None
             if self.recency_halflife is not None and self.stm_buffer is None:
-                (bx, by), idx = buffer.sample_recent(1, self.recency_halflife, generator=gen)
+                parts, idx = buffer.sample_recent(1, self.recency_halflife, generator=gen)
             else:
-                (bx, by), idx = buffer.sample(1, generator=gen)
-            res = self.stm.episode(bx, by, learn=True)
+                parts, idx = buffer.sample(1, generator=gen)
+            bx, by, bp = self._split(parts)
+            res = self.stm.episode(bx, by, learn=True, prev=bp)
             if self.stm_buffer is not None:
                 buffer.rescore(idx, self.ltm.novelty(res["logits"][-1].detach(), by))
             self.replay_episodes += 1
 
     @torch.no_grad()
-    def _probe(self, x, y):
-        logits = self.stm.episode(x)["logits"][-1]
+    def _probe(self, x, y, prev=None):
+        logits = self.stm.episode(x, prev=prev)["logits"][-1]
         return float(F.softmax(logits, dim=1).gather(1, y[:, None]).mean())
 
-    def _quiet_probe(self, x, y):
+    def _quiet_probe(self, x, y, prev=None):
         with torch.random.fork_rng(devices=[]):
-            return self._probe(x, y)
+            return self._probe(x, y, prev)
 
-    def _live(self, x, y):
+    def _live(self, x, y, prev=None):
         pred = None
         first = None
-        p_prev = self._probe(x, y) if self.block > 0 else None
+        p_prev = self._probe(x, y, prev) if self.block > 0 else None
         flat = 0
         rec = None
         if self.trace is not None:
-            rec = {"p0": p_prev if p_prev is not None else self._quiet_probe(x, y), "blocks": [], "stop": "cap"}
+            rec = {"p0": p_prev if p_prev is not None else self._quiet_probe(x, y, prev), "blocks": [], "stop": "cap"}
         for k in range(self.repeats):
             if k > 0:
                 self._replay(self.interleave)
                 if rec is not None and rec["blocks"] and len(rec["blocks"][-1]) == 2:
-                    rec["blocks"][-1].append(self._quiet_probe(x, y))  # after the replay that follows the probe
-            res = self.stm.episode(x, y, learn=self.learn_live)
+                    rec["blocks"][-1].append(self._quiet_probe(x, y, prev))  # after the replay that follows the probe
+            res = self.stm.episode(x, y, learn=self.learn_live, prev=prev)
             self.live_episodes += 1
             if pred is None:
                 first = res["logits"][-1].detach()
                 pred = first.argmax(1)
             if self.block > 0 and (k + 1) % self.block == 0 and k + 1 < self.repeats:
-                p_now = self._probe(x, y)
+                p_now = self._probe(x, y, prev)
                 if rec is not None:
                     rec["blocks"].append([k + 1, p_now])
                 flat = flat + 1 if p_now - p_prev < self.gain_eps else 0
@@ -758,7 +768,7 @@ class CLSModel(StreamModel):
         if self.stm_buffer is not None:
             self.stm_buffer.write((x, y), self.ltm.novelty(first, y))
         if rec is not None:
-            rec.update(repeats=k + 1, p_end=self._quiet_probe(x, y))
+            rec.update(repeats=k + 1, p_end=self._quiet_probe(x, y, prev))
             self.trace.append(rec)
         return pred
 
@@ -768,19 +778,23 @@ class CLSModel(StreamModel):
         return self.exposures >= self.stm_delay
 
     def observe(self, x, y):
+        prev = self._context(x)
+        self.ltm.prev = prev
         if not self.online:
             self.exposures += len(x)
+            self.prev_x = x
             return self.ltm.observe(x, y)
         self.exposures += len(x)
         self._ensure_key_fit()
         with side_context(self.side):
-            pred = self._live(x, y)
+            pred = self._live(x, y, prev if self.paired else None)
             self.replay_pending += self.replay_ratio
             while self.replay_pending >= 1:
                 self.replay_pending -= 1
                 self._replay(1)
         before = self.ltm.updates
         self.ltm.observe(x, y)
+        self.prev_x = x
         self._after_ltm(before)
         return pred
 
@@ -792,10 +806,11 @@ class CLSModel(StreamModel):
         if m.config.input_conditioning != "whiten":
             return
         buf = self.ltm.buffer
-        x, _ = buf.unpack(buf.buf[:buf.size])
+        x, _, prev = self._split(buf.unpack(buf.buf[:buf.size]))
         with torch.no_grad():
             out = self.stm._ltm(x, None)
-            obs = self.stm.observation(out, torch.zeros(len(x), m.bias_size))
+            out_prev = self.stm._ltm(prev if prev is not None else x, None) if self.paired else None
+            obs = self.stm.observation(out, torch.zeros(len(x), m.bias_size), out_prev)
         m.input_conditioner_first.fit(obs)
         m.input_conditioner_all.fit(obs)
         self.key_fits += 1
@@ -805,6 +820,21 @@ class CLSModel(StreamModel):
     def _ensure_key_fit(self):
         if self.key_fits == 0:
             self.fit_key_conditioning()
+
+    prev_x = None  # the previous stream image (the paired STM's context)
+
+    @property
+    def paired(self):
+        return bool(self.stm.model.config.context_images)
+
+    def _context(self, x):
+        """The current sample's context image: the previous stream image (the first sample's own image)."""
+        return self.prev_x if self.prev_x is not None else x
+
+    @staticmethod
+    def _split(parts):
+        """Buffer parts -> (image, label, context or None)."""
+        return parts[0], parts[1], (parts[2] if len(parts) > 2 else None)
 
     def record_utilisation(self):
         """Diagnostics (Dave 3 Dec 2026, clique diversity): the current STM's cell usage over its lifetime (actor and
@@ -831,19 +861,20 @@ class CLSModel(StreamModel):
             self.last_reset = self.exposures
 
     @torch.no_grad()
-    def predict(self, x):
+    def predict(self, x, prev=None):
+        """prev: context images for the paired STM (Dave 4 Dec 2026: evaluation pairs each image with a partner)."""
         if not self.online:
             return self.ltm.predict(x)
         self._ensure_key_fit()  # the first checkpoint after the pre-training comes before the first online exposure
-        return self.stm.episode(x)["logits"][-1]
+        return self.stm.episode(x, prev=prev)["logits"][-1]
 
     @torch.no_grad()
-    def predict_variants(self, x):
+    def predict_variants(self, x, prev=None):
         if not self.online:
             logits = self.ltm.predict(x)
             return {"stm": logits, "ltm": logits}
         self._ensure_key_fit()
-        logits = self.stm.episode(x)["logits"]
+        logits = self.stm.episode(x, prev=prev)["logits"]
         return {"stm": logits[-1], "ltm": logits[0]}
 
     def memory_values(self):
@@ -880,14 +911,16 @@ class CLSModel(StreamModel):
             return
         gen = self.side.gen if self.side is not None else None
         if torch.rand(1, generator=gen).item() * (n_l + n_u) < n_u:
-            (bx, ba), _ = self.unrewarded.sample(1, generator=gen)
-            self.stm.episode(bx, learn=True, zero_for=ba, generator=self.task_gen)
+            parts, _ = self.unrewarded.sample(1, generator=gen)
+            bx, ba, bp = self._split(parts)
+            self.stm.episode(bx, learn=True, zero_for=ba, generator=self.task_gen, prev=bp)
         else:
             if self.recency_halflife is not None:
-                (bx, by), _ = self.ltm.buffer.sample_recent(1, self.recency_halflife, generator=gen)
+                parts, _ = self.ltm.buffer.sample_recent(1, self.recency_halflife, generator=gen)
             else:
-                (bx, by), _ = self.ltm.buffer.sample(1, generator=gen)
-            self.stm.episode(bx, by, learn=True)
+                parts, _ = self.ltm.buffer.sample(1, generator=gen)
+            bx, by, bp = self._split(parts)
+            self.stm.episode(bx, by, learn=True, prev=bp)
         self.replay_episodes += 1
 
     def observe_reward(self, x, reward_fn, gen):
@@ -902,32 +935,36 @@ class CLSModel(StreamModel):
             raise ValueError("the sparse-reward task starts when the STM is online (after the dense pre-training)")
         self.exposures += len(x)
         self._ensure_key_fit()
+        prev = self._context(x) if self.paired else None
+        if self.paired and self.elig is not None:
+            raise ValueError("the paired STM and the eligibility trace are not combined")
         with side_context(self.side):
             with torch.no_grad():
-                logits = self.stm.episode(x)["logits"][-1]
+                logits = self.stm.episode(x, prev=prev)["logits"][-1]
             a = sample_action(logits, gen)
             r = reward_fn(int(a[0]))
             credited = self.elig.step(x, r, a) if self.elig is not None else []
             if r:
-                self._live(x, a)
+                self._live(x, a, prev)
                 if self.trace_to in ("stm", "both"):
                     for xn, yn in credited:
                         self._live(xn, yn)  # thinks on a credited sample as on a rewarded one
             else:
-                self.stm.episode(x, learn=True, zero_for=a, generator=self.task_gen)
+                self.stm.episode(x, learn=True, zero_for=a, generator=self.task_gen, prev=prev)
                 self.live_episodes += 1
                 if torch.rand(1, generator=self.task_gen).item() < self.store_p:
-                    self.unrewarded.write((x, a), torch.zeros(1))
+                    self.unrewarded.write((x, a) if prev is None else (x, a, prev), torch.zeros(1))
             self.replay_pending += self.replay_ratio
             while self.replay_pending >= 1:
                 self.replay_pending -= 1
                 self._replay(1)
         before = self.ltm.updates
         if r:
-            self.ltm.buffer.write((x, a), self.ltm.novelty(self.ltm.predict(x), a))
+            self.ltm.buffer.write(self.ltm._parts(x, a, prev), self.ltm.novelty(self.ltm.predict(x), a))
         if self.trace_to in ("ltm", "both"):
             for xn, yn in credited:
                 self.ltm.buffer.write((xn, yn), self.ltm.novelty(self.ltm.predict(xn), yn))
         self.ltm.advance(len(x))
+        self.prev_x = x
         self._after_ltm(before)
         return a, r

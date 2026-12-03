@@ -109,8 +109,12 @@ class RLSTM:
         groups["critic"] = list(self.model.model_critic.parameters())
         return groups
 
-    def observation(self, out, bias):
-        return torch.cat([out["features"], bias, out["logits"]], dim=1).detach()
+    def observation(self, out, bias, out_prev=None):
+        """[features, bias, logits] of the current image; with a context image, then its [features, logits]."""
+        parts = [out["features"], bias, out["logits"]]
+        if out_prev is not None:
+            parts += [out_prev["features"], out_prev["logits"]]
+        return torch.cat(parts, dim=1).detach()
 
     def _input(self, history):
         x = history.get_tensor_vector()
@@ -125,7 +129,7 @@ class RLSTM:
             bias = bias @ self.bias_basis
         return self.ltm.run(x, bias)
 
-    def episode(self, x, y=None, learn=False, sample=None, defer=False, zero_for=None, generator=None):
+    def episode(self, x, y=None, learn=False, sample=None, defer=False, zero_for=None, generator=None, prev=None):
         """
         x: [B, ...] LTM inputs; y: [B] labels (training) or None. learn requires y or zero_for. sample: draw the bias
         from the policy (default: in training, or when eval_bias is "sample"). Returns a dict of per-step diagnostics:
@@ -136,6 +140,10 @@ class RLSTM:
         Only that outcome is known: the episode's answer is drawn from the softmax of its final logits (`generator`);
         if it is the unrewarded action, every step's reward is 0 (the floor of the graded scale) and the STM learns
         from it; otherwise the outcome is unknown and there is no update (result["kept"] False).
+
+        prev: [B, ...] context images (Dave 4 Dec 2026; with model.config.context_images): each step's bias is applied
+        to the context image too, and its LTM output (features, logits) joins the observation; only the current
+        image's output is the answer, scored and rewarded. A missing context is taken to be the current image.
         """
         if learn and y is None and zero_for is None:
             raise ValueError("learning needs the label (or zero_for, an unrewarded action)")
@@ -148,8 +156,11 @@ class RLSTM:
         history = ObservationHistory(ObservationHistoryConfig(batch_size=B, history_size=H,
                                                               observation_size=self.model.observation_size))
         bias = torch.zeros(B, self.model.bias_size)
+        paired = bool(cfg.context_images)
+        if paired and prev is None:
+            prev = x
         out = self._ltm(x, None)
-        obs = self.observation(out, bias)
+        obs = self.observation(out, bias, self._ltm(prev, None) if paired else None)
         if learn:
             self.model.update_input_statistics(obs, history.is_empty())
         history.update(obs)
@@ -171,7 +182,7 @@ class RLSTM:
                 a = a.detach()
                 bias = bias + a if self.incremental else a   # bias applied (cumulative if incremental)
                 out = self._ltm(x, bias)
-                obs = self.observation(out, bias)
+                obs = self.observation(out, bias, self._ltm(prev, bias) if paired else None)
                 if learn:
                     self.model.update_input_statistics(obs, history.is_empty())
                 history.update(obs)

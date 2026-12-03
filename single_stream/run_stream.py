@@ -120,6 +120,9 @@ def build_parser(description=__doc__):
                    help="whiten (Dave 4 Dec 2026): ZCA whitening of the mask key with shrinkage --stm-whiten-lambda, "
                         "fitted on the LTM's buffer when the STM comes online and after each STM reset (cls)")
     p.add_argument("--stm-whiten-lambda", type=float, default=0.1)
+    p.add_argument("--stm-context-images", type=int, default=0, choices=[0, 1],
+                   help="paired STM (Dave 4 Dec 2026): 1 = each thinking step also biases the previous stream image "
+                        "and the STM observes its LTM output; the buffers store each sample's predecessor (cls)")
     p.add_argument("--stm-no-value-input", action="store_true", help="actor does not see the critic's values")
     p.add_argument("--stm-eval-bias", default="mean", choices=["mean", "sample"])
     p.add_argument("--stm-repeats", type=int, default=1, help="r: independent episodes per live sample")
@@ -240,7 +243,8 @@ def build_model(args, train, token_shape=None, ltm=None):
             raise ValueError("buffered uses --replay-steps, not --steps")
         del common["steps"]
         gate = NoveltyGate(args.gate_floor, seed=args.seed + 1)
-        parts = part_specs(train.x[:1], train.y[:1])  # (image, label)
+        paired = args.model == "cls" and getattr(args, "stm_context_images", 0)
+        parts = part_specs(train.x[:1], train.y[:1], *((train.x[:1],) if paired else ()))  # (image, label[, prev])
         if args.buffer == "ring":
             buffer = RingBuffer(args.replay_capacity, parts, gate, seed=args.seed)
         elif args.buffer == "priority":
@@ -252,6 +256,7 @@ def build_model(args, train, token_shape=None, ltm=None):
                                   seed=args.seed)
         ltm = BufferedReplayLTM(net, buffer=buffer, batch=args.replay_batch, period=args.replay_period,
                                 steps=args.replay_steps, optimizer=args.optimizer, live=args.replay_live, **common)
+        ltm.store_prev = bool(paired)
         if cbp is not None:
             cbp.opt = ltm.opt
         if args.model == "buffered":
@@ -268,6 +273,8 @@ def build_cls(args, ltm, net, train):
     parts = part_specs(train.x[:1], train.y[:1])
     if args.replay_live:
         raise ValueError("cls: the LTM learns only in sleep (no --replay-live)")
+    if getattr(args, "stm_context_images", 0) and args.stm_buffer not in ("shared", "shared-recent"):
+        raise ValueError("--stm-context-images replays from the LTM's buffer (shared or shared-recent)")
     side = make_side(args)
     with side_context(side):
         stm = build_stm(args, net, train.num_classes)
@@ -334,6 +341,7 @@ def build_stm(args, net, num_classes):
         num_classes=num_classes, policy_std=args.stm_policy_std, eval_bias=args.stm_eval_bias,
         actor_value_input=not args.stm_no_value_input, input_conditioning=args.stm_conditioning,
         input_whiten_lambda=getattr(args, "stm_whiten_lambda", 0.1),
+        context_images=getattr(args, "stm_context_images", 0),
         mask_key=args.stm_mask_key, recruit_rate=args.stm_recruit_rate, recruit_idle_steps=args.stm_recruit_idle,
         recruit_prob=args.stm_recruit_prob, stm_critic_sparse_init=args.stm_sparse_init in ("critic", "both"),
         stm_actor_sparse_init=args.stm_sparse_init in ("actor", "both"), step_input=args.stm_step_input, class_bonus=args.stm_class_bonus, seed=args.seed)

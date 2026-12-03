@@ -65,6 +65,7 @@ class MnistModelConfig:
     policy_ratio_limit: float = 0.1
 
     num_classes: int = 0
+    context_images: int = 0  # Dave 4 Dec 2026: 1 = the STM also sees a context image (features, logits) each step
     policy_std: float | None = 0.5
     eval_bias: str = "mean"  # "mean" or "sample" at evaluation
     actor_value_input: bool = True  # the critic's values of the history steps are part of the actor's input
@@ -190,6 +191,8 @@ class MnistModel:
 
     def create_models(self):
         self.observation_part_sizes = [self.encoded_size, self.bias_size, self.config.num_classes]
+        if self.config.context_images:  # [features, bias, logits] of the current image, then the context image's
+            self.observation_part_sizes += [self.encoded_size, self.config.num_classes] * self.config.context_images
         self.observation_size = sum(self.observation_part_sizes)
         self.critic_input_size = self.observation_size * self.config.history_size
         if self.is_first_observation_input():

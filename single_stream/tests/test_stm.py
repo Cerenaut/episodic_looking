@@ -830,3 +830,42 @@ class TestWhitenConditioning(unittest.TestCase):
         self.assertEqual(cls.resets, 2)
         self.assertEqual(cls.key_fits, 3)
         self.assertFalse(torch.equal(cls.stm.model.input_conditioner_first.whiten_matrix, torch.eye(len(w))))
+
+
+class TestPairedSTM(unittest.TestCase):
+    """Paired STM (Dave 4 Dec 2026): a context image is biased with the current one and observed by the STM."""
+
+    X = 49 * 8
+
+    def test_observation_and_context_effect(self):
+        net, stm = make_stm(steps=2, history=2, context_images=1)
+        m = stm.model
+        self.assertEqual(m.observation_size, 2 * net.d_model + m.bias_size + 2 * 10)
+        x, p1, p2 = torch.rand(1, self.X), torch.rand(1, self.X), torch.rand(1, self.X)
+        torch.manual_seed(0); a = stm.episode(x, prev=p1)["logits"]
+        torch.manual_seed(0); b = stm.episode(x, prev=p1)["logits"]
+        torch.manual_seed(0); c = stm.episode(x, prev=p2)["logits"]
+        torch.testing.assert_close(a, b)
+        torch.testing.assert_close(a[0], c[0])           # step 0: the current image's unbiased output
+        self.assertFalse(torch.allclose(a[-1], c[-1]))  # the context changes the policy's bias
+        stm.episode(x, torch.tensor([3]), learn=True, prev=p1)  # learning runs
+        stm.episode(x, learn=True, zero_for=torch.tensor([3]), generator=torch.Generator().manual_seed(1), prev=p1)
+
+    def test_cls_reward_task_paired(self):
+        net, stm = make_stm(steps=2, history=2, context_images=1)
+        spec = part_specs(torch.rand(1, self.X), torch.zeros(1, dtype=torch.long), torch.rand(1, self.X))
+        ltm = BufferedReplayLTM(net, lr=0.01, buffer=PriorityBuffer(50, spec), batch=4, period=4)
+        ltm.store_prev = True
+        cls = CLSModel(ltm, stm, repeats=2, interleave=1)
+        cls.enable_reward_task(RingBuffer(20, spec, seed=0), store_p=1.0, seed=0)
+        gen = torch.Generator().manual_seed(0)
+        xs = [torch.full((1, self.X), float(i) / 10) for i in range(6)]
+        for x, r in zip(xs, [0, 1, 0, 1, 0, 0]):
+            cls.observe_reward(x, lambda act, r=r: r, gen)
+        self.assertEqual(ltm.buffer.written, 2)
+        # stored predecessors: the rewarded samples 1 and 3 have contexts 0 and 2
+        parts, _ = ltm.buffer.sample(2)
+        pairs = {round(float(x[0]), 2): round(float(p[0]), 2) for x, p in zip(parts[0], parts[2])}
+        self.assertEqual(pairs, {0.1: 0.0, 0.3: 0.2})
+        self.assertEqual(cls.unrewarded.written, 4)
+        cls.predict(torch.rand(3, self.X), prev=torch.rand(3, self.X))
