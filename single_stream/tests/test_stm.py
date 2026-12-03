@@ -869,3 +869,30 @@ class TestPairedSTM(unittest.TestCase):
         self.assertEqual(pairs, {0.1: 0.0, 0.3: 0.2})
         self.assertEqual(cls.unrewarded.written, 4)
         cls.predict(torch.rand(3, self.X), prev=torch.rand(3, self.X))
+
+
+class TestFreezeSharedAndContextKey(unittest.TestCase):
+
+    def test_freeze_shared_keeps_shared_actor_params(self):
+        net, _ = make_stm(steps=2, history=2)
+        config = MnistModelConfig(encoder_sparsity=16, history_size=2, model_hidden_size=200, num_classes=10)
+        stm = RLSTM(net, MnistModel(config, encoded_size=net.d_model, bias_size=net.bias_size), steps=2,
+                    freeze_shared=True)
+        shared = [p.detach().clone() for p in stm.param_groups["actor_shared"]]
+        hidden = [p.detach().clone() for p in stm.param_groups["actor_hidden"]]
+        for i in range(3):
+            stm.episode(torch.rand(1, 49 * 8), torch.tensor([i]), learn=True)
+        for a, b in zip(shared, stm.param_groups["actor_shared"]):
+            torch.testing.assert_close(a, b)
+        self.assertTrue(any(not torch.equal(a, b) for a, b in zip(hidden, stm.param_groups["actor_hidden"])))
+
+    def test_context_key_weight_zero_ignores_the_context_in_the_clique(self):
+        net, stm = make_stm(steps=2, history=2, context_images=1, mask_key_context_weight=0.0)
+        x = torch.rand(1, 49 * 8)
+        a = stm.episode(x, prev=torch.rand(1, 49 * 8))["active_actor"][0]
+        b = stm.episode(x, prev=torch.rand(1, 49 * 8))["active_actor"][0]
+        torch.testing.assert_close(a, b)
+        net2, stm2 = make_stm(steps=2, history=2, context_images=1)
+        a2 = stm2.episode(x, prev=torch.rand(1, 49 * 8))["active_actor"][0]
+        b2 = stm2.episode(x, prev=torch.rand(1, 49 * 8))["active_actor"][0]
+        self.assertFalse(torch.equal(a2, b2))

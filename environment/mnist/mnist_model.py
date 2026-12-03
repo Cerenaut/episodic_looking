@@ -66,6 +66,7 @@ class MnistModelConfig:
 
     num_classes: int = 0
     context_images: int = 0  # Dave 4 Dec 2026: 1 = the STM also sees a context image (features, logits) each step
+    mask_key_context_weight: float = 1.0  # weight of the context image's parts in the mask key (0: current image only)
     policy_std: float | None = 0.5
     eval_bias: str = "mean"  # "mean" or "sample" at evaluation
     actor_value_input: bool = True  # the critic's values of the history steps are part of the actor's input
@@ -253,6 +254,8 @@ class MnistModel:
         key_weight = torch.ones(O, device=self.device)
         key_weight[E:E + Bs] = self.config.mask_key_bias_weight
         key_weight[E + Bs:] = self.config.mask_key_logit_weight
+        if self.config.context_images:
+            key_weight[E + Bs + self.config.num_classes:] = self.config.mask_key_context_weight
         self.mask_key_weight = key_weight
         if self.config.mask_key == MnistModel.MASK_KEY_HISTORY:
             return O * self.config.history_size

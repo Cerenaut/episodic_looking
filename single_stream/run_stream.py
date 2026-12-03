@@ -120,6 +120,11 @@ def build_parser(description=__doc__):
                    help="whiten (Dave 4 Dec 2026): ZCA whitening of the mask key with shrinkage --stm-whiten-lambda, "
                         "fitted on the LTM's buffer when the STM comes online and after each STM reset (cls)")
     p.add_argument("--stm-whiten-lambda", type=float, default=0.1)
+    p.add_argument("--stm-context-key-weight", type=float, default=1.0,
+                   help="paired STM: weight of the context image in the clique key (0: the key is the current image)")
+    p.add_argument("--stm-freeze-shared", action="store_true",
+                   help="diagnostic (Dave 4 Dec 2026): freeze the actor's parameters shared by every clique (input "
+                        "layer norm, output bias) at their initial values")
     p.add_argument("--stm-context-images", type=int, default=0, choices=[0, 1],
                    help="paired STM (Dave 4 Dec 2026): 1 = each thinking step also biases the previous stream image "
                         "and the STM observes its LTM output; the buffers store each sample's predecessor (cls)")
@@ -294,7 +299,7 @@ def build_cls(args, ltm, net, train):
         from single_stream.stm import RLSTM
         return RLSTM(net, copy.deepcopy(initial), steps=args.stm_steps, lr=args.stm_lr, momentum=args.stm_momentum,
                      bias_basis=stm.bias_basis, incremental=args.stm_incremental, grad_stats=False,
-                     momentum_active=args.stm_momentum_active)
+                     momentum_active=args.stm_momentum_active, freeze_shared=getattr(args, "stm_freeze_shared", False))
     return CLSModel(ltm, stm, repeats=args.stm_repeats, replay_ratio=args.stm_replay_ratio,
                     learn_live=not args.stm_no_live, block=args.stm_block, stop_p=args.stm_stop_p,
                     patience=args.stm_patience, gain_eps=args.stm_gain_eps, interleave=args.stm_interleave,
@@ -342,6 +347,7 @@ def build_stm(args, net, num_classes):
         actor_value_input=not args.stm_no_value_input, input_conditioning=args.stm_conditioning,
         input_whiten_lambda=getattr(args, "stm_whiten_lambda", 0.1),
         context_images=getattr(args, "stm_context_images", 0),
+        mask_key_context_weight=getattr(args, "stm_context_key_weight", 1.0),
         mask_key=args.stm_mask_key, recruit_rate=args.stm_recruit_rate, recruit_idle_steps=args.stm_recruit_idle,
         recruit_prob=args.stm_recruit_prob, stm_critic_sparse_init=args.stm_sparse_init in ("critic", "both"),
         stm_actor_sparse_init=args.stm_sparse_init in ("actor", "both"), step_input=args.stm_step_input, class_bonus=args.stm_class_bonus, seed=args.seed)
@@ -349,7 +355,7 @@ def build_stm(args, net, num_classes):
     model = MnistModel(config, encoded_size=net.d_model, bias_size=net.bias_size if basis is None else basis.shape[0])
     return RLSTM(net, model, steps=args.stm_steps, lr=args.stm_lr, momentum=args.stm_momentum, bias_basis=basis,
                  incremental=args.stm_incremental, grad_stats=False,
-                     momentum_active=args.stm_momentum_active)
+                 momentum_active=args.stm_momentum_active, freeze_shared=getattr(args, "stm_freeze_shared", False))
 
 
 @torch.no_grad()

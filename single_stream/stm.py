@@ -77,9 +77,10 @@ class RLSTM:
     """
 
     def __init__(self, ltm_net, model: MnistModel, steps=4, lr=0.01, momentum=0.5, bias_basis=None,
-                 incremental=False, grad_stats=True, momentum_active=False):
+                 incremental=False, grad_stats=True, momentum_active=False, freeze_shared=False):
         self.ltm = ltm_net          # BiasableTransformer (shared with the LTM model; read-only here)
         self.model = model
+        self.freeze_shared = freeze_shared
         self.bias_basis = bias_basis
         self.incremental = incremental
         self.grad_stats = grad_stats
@@ -88,7 +89,11 @@ class RLSTM:
         self.lr = lr
         self.buffers = {}    # momentum buffers of the momentum_active step
         self.steps = steps
-        self.opt = torch.optim.SGD(model.get_trainable_parameters(), lr=lr, momentum=momentum)
+        if freeze_shared:  # diagnostic (Dave 4 Dec 2026): the actor's parameters shared by every clique stay at init
+            for p in self._param_groups()["actor_shared"]:
+                p.requires_grad_(False)
+        self.opt = torch.optim.SGD([p for p in model.get_trainable_parameters() if p.requires_grad], lr=lr,
+                                   momentum=momentum)
         self.episodes = 0
         self.recruited = 0
         self.last_update = None   # diagnostics of the last update (losses, advantages, gradient norms)
@@ -249,8 +254,8 @@ class RLSTM:
             loss.backward()
             if k == 0 and self.grad_stats:
                 for name, params in self.param_groups.items():
-                    stats[f"grad_{name}"] = float(torch.sqrt(sum((p.grad ** 2).sum() for p in params
-                                                                 if p.grad is not None)))
+                    stats[f"grad_{name}"] = float(torch.sqrt(sum(((p.grad ** 2).sum() for p in params
+                                                                  if p.grad is not None), torch.tensor(0.0))))
             if cells is None:
                 self.opt.step()
             else:
@@ -289,8 +294,8 @@ class RLSTM:
             loss.backward()
             if k == 0 and self.grad_stats:
                 for name, params in self.param_groups.items():
-                    stats[f"grad_{name}"] = float(torch.sqrt(sum((p.grad ** 2).sum() for p in params
-                                                                 if p.grad is not None)))
+                    stats[f"grad_{name}"] = float(torch.sqrt(sum(((p.grad ** 2).sum() for p in params
+                                                                  if p.grad is not None), torch.tensor(0.0))))
             self.opt.step()
         self.last_update = stats
 
