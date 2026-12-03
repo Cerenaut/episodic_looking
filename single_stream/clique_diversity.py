@@ -52,6 +52,10 @@ def main():
     p.add_argument("--k", default="16,24,32")
     p.add_argument("--conditioning", default="none,centre,centre-scale,layernorm")
     p.add_argument("--per-class", type=int, default=100)
+    p.add_argument("--logit-weights", default="1", help="mask-key weight(s) of the logits part (MnistModel default 1)")
+    p.add_argument("--alt-keys", default="", help="also score alternative key sources with the same encoder shape: "
+                   "ltm_whiten (LTM features, PCA-whitened on the pre-training images), tokens_mean (the frozen "
+                   "preprocessor tokens averaged over positions), tokens_flat (all tokens); centred on pre-training")
     own, rest = p.parse_known_args()
     args = parse_args(rest + ["--out", own.out])
     os.makedirs(own.out, exist_ok=True)
@@ -92,8 +96,8 @@ def main():
         return stm.observation(out, torch.zeros(len(x), stm.model.bias_size))
 
     results = []
-    for H, k, cond in itertools.product([int(v) for v in own.hidden.split(",")], [int(v) for v in own.k.split(",")],
-                                        own.conditioning.split(",")):
+    for H, k, cond, lw in itertools.product([int(v) for v in own.hidden.split(",")], [int(v) for v in own.k.split(",")],
+                                            own.conditioning.split(","), [float(v) for v in own.logit_weights.split(",")]):
         a = copy.copy(args)
         a.stm_hidden, a.stm_sparsity, a.stm_conditioning = H, k, cond
         torch.manual_seed(args.seed)
@@ -104,22 +108,73 @@ def main():
                 obs = first_obs(stm, x_tr[pre_rows])
                 while not m.input_conditioner_first.is_frozen():
                     m.input_conditioner_first.update(obs)
-            key = m.input_conditioner_first(first_obs(stm, x_ev)) * m.mask_key_weight
+            w = m.mask_key_weight.clone()
+            w[m.encoded_size + m.bias_size:] = lw
+            obs_ev = first_obs(stm, x_ev)
+            key = m.input_conditioner_first(obs_ev) * w
+            pred = obs_ev[:, -2:].argmax(1).numpy()  # the LTM's predicted label
             cl = m.model_actor.encode(key)
         J = jaccard(cl, cl)
         same = torch.from_numpy(f_ev[:, None] == f_ev[None, :])
         off = ~torch.eye(len(f_ev), dtype=torch.bool)
         mask = lambda fa, fb: torch.from_numpy(np.isin(f_ev, fa)[:, None] & np.isin(f_ev, fb)[None, :])
         counts = torch.bincount(cl.flatten(), minlength=H)
-        rec = {"H": H, "k": k, "density": k / H, "conditioning": cond,
+        sp = torch.from_numpy(pred[:, None] == pred[None, :])
+        rec = {"H": H, "k": k, "density": k / H, "conditioning": cond, "logit_w": lw,
                "cells_used": float((counts > 0).float().mean()),
                "top_share": float(counts.max()) / len(f_ev),
                "J_within": float(J[same & off].mean()),
                "J_pair": float(J[mask([remap[0]], [remap[1]])].mean()),
                "J_new_old": float(J[mask(remap, sched["pretrain"])].mean()),
-               "J_all": float(J[~same].mean())}
+               "J_all": float(J[~same].mean()),
+               "J_diffclass_samepred": float(J[~same & sp].mean()), "J_diffclass_diffpred": float(J[~same & ~sp].mean()),
+               "key_norm_features": float(key[:, :m.encoded_size].norm(dim=1).mean()),
+               "key_norm_logits": float(key[:, m.encoded_size + m.bias_size:].norm(dim=1).mean())}
         results.append(rec)
         print(" ".join(f"{k_}={v:.3f}" if isinstance(v, float) else f"{k_}={v}" for k_, v in rec.items()), flush=True)
+    if own.alt_keys:
+        from model.sparse.sparse_distributed_encoder import SparseDistributedEncoder
+        stm0 = build_stm(args, net, 2)
+        with torch.no_grad():
+            f_pre = stm0._ltm(x_tr[pre_rows], None)["features"]
+            f_ev_ = stm0._ltm(x_ev, None)["features"]
+            pred = stm0._ltm(x_ev, None)["logits"].argmax(1).numpy()
+        C = pre.channels
+        sources = {}
+        for name in own.alt_keys.split(","):
+            if name == "ltm_whiten":
+                mu = f_pre.mean(0)
+                u, sv, vt = torch.linalg.svd(f_pre - mu, full_matrices=False)
+                W = vt.T / (sv / np.sqrt(len(f_pre)) + 1e-3)
+                sources[name] = ((f_pre - mu) @ W, (f_ev_ - mu) @ W)
+            elif name == "tokens_mean":
+                g = lambda x: x.reshape(len(x), -1, C).mean(1)
+                sources[name] = (g(x_tr[pre_rows]), g(x_ev))
+            elif name == "tokens_flat":
+                sources[name] = (x_tr[pre_rows], x_ev)
+            else:
+                raise ValueError(name)
+        for (name, (kp, ke)), H, k in itertools.product(sources.items(), [int(v) for v in own.hidden.split(",")],
+                                                         [int(v) for v in own.k.split(",")]):
+            key = ke - kp.mean(0)
+            enc = SparseDistributedEncoder(input_key_size=key.shape[1], memory_size=H, sparsity=k,
+                                           device=torch.device("cpu"), seed=args.seed)
+            with torch.no_grad():
+                cl = enc.encode(key)
+            J = jaccard(cl, cl)
+            same = torch.from_numpy(f_ev[:, None] == f_ev[None, :])
+            off = ~torch.eye(len(f_ev), dtype=torch.bool)
+            mask = lambda fa, fb: torch.from_numpy(np.isin(f_ev, fa)[:, None] & np.isin(f_ev, fb)[None, :])
+            sp = torch.from_numpy(pred[:, None] == pred[None, :])
+            counts = torch.bincount(cl.flatten(), minlength=H)
+            rec = {"key": name, "H": H, "k": k, "cells_used": float((counts > 0).float().mean()),
+                   "top_share": float(counts.max()) / len(f_ev), "J_within": float(J[same & off].mean()),
+                   "J_pair": float(J[mask([remap[0]], [remap[1]])].mean()),
+                   "J_new_old": float(J[mask(remap, sched["pretrain"])].mean()), "J_all": float(J[~same].mean()),
+                   "J_diffclass_samepred": float(J[~same & sp].mean()),
+                   "J_diffclass_diffpred": float(J[~same & ~sp].mean())}
+            results.append(rec)
+            print(" ".join(f"{k_}={v:.3f}" if isinstance(v, float) else f"{k_}={v}" for k_, v in rec.items()), flush=True)
     json.dump({"argv": sys.argv[1:], "results": results}, open(os.path.join(own.out, "clique_diversity.json"), "w"),
               indent=1)
 
