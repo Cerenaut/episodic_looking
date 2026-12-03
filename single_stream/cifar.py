@@ -188,7 +188,7 @@ def score(records, phases, points=POINTS):
     return score_single(records, phases, points)
 
 
-def score_paired(records, phases, points=POINTS):
+def score_paired(records, phases, points=POINTS, every=64):
     """
     Paired introductions (records: n and mem are {fine: value} over the pair). For each class f of a pair, at its
     n-th exposure (the first checkpoint there) for n in points, with its partner g as the control (Dave 27 Nov 2026:
@@ -198,16 +198,35 @@ def score_paired(records, phases, points=POINTS):
       Retention       pooled accuracy on the seen classes and the pair at the phase's end; reported, not in Overall
       Resilience      Generalisation in the resilience phase
     Each averaged over n, the pair's two classes and the phases; Overall, Overall - worst, rescaled as score_single.
+    Whole-phase variants (Dave 3 Dec 2026: under sparse reward, learning comes after the first 64 exposures, which the
+    few-shot points never see): "Memorisation (whole phase)" and "Generalisation (whole phase)" average the same
+    pair terms over the phase's regular checkpoints (every `every` phase exposures, and its last) instead of the
+    points, for each class once it has been shown (n > 0); "Overall (whole phase)" is the mean of those two,
+    Protection and Resilience (Resilience as before; reported alongside, not replacing, Overall).
     """
     def pooled(r, classes):
         return float(np.mean([r["acc"][str(f)] for f in classes])) if classes else float("nan")
 
     per = {"Memorisation": [], "Generalisation": [], "zero_shot": [], "Protection": [], "Retention": []}
+    whole = {"Memorisation (whole phase)": [], "Generalisation (whole phase)": []}
     res = []
     for i, ph in enumerate(phases):
         rs = [r for r in records if r["phase"] == i]
         if ph["kind"] == "pretrain" or not rs:
             continue
+        regular = [r for r in rs if r.get("t_phase") is None or (r["t_phase"] > 0 and r["t_phase"] % every == 0)]
+        if rs[-1] not in regular:
+            regular.append(rs[-1])
+        wm, wg = [], []
+        for f, g in (ph["new"], ph["new"][::-1]):
+            f, g = str(f), str(g)
+            for r in regular:
+                if r["n"][f] > 0 and r["mem"][f] is not None:
+                    wm.append(0.5 * (r["mem"][f] + r["acc"][g]))
+                    wg.append(0.5 * (r["acc"][f] + r["acc"][g]))
+        if ph["kind"] != "resilience":
+            whole["Memorisation (whole phase)"].append(np.mean(wm) if wm else np.nan)
+            whole["Generalisation (whole phase)"].append(np.mean(wg) if wg else np.nan)
         mem, gen, zero = [], [], []
         for f, g in (ph["new"], ph["new"][::-1]):
             f, g = str(f), str(g)
@@ -228,7 +247,14 @@ def score_paired(records, phases, points=POINTS):
         per["zero_shot"].append(np.mean(zero))
         per["Protection"].append(min(pooled(r, others) for r in rs))
         per["Retention"].append(pooled(rs[-1], others + list(ph["new"])))
-    return _summarise(per, res)
+    out = _summarise(per, res)
+    for k, v in whole.items():
+        out[k] = float(np.nanmean(v)) if v else float("nan")
+    parts = [out["Memorisation (whole phase)"], out["Generalisation (whole phase)"], out["Protection"],
+             out["Resilience"]]
+    parts = [x for x in parts if not np.isnan(x)]
+    out["Overall (whole phase)"] = float(np.mean(parts)) if parts else float("nan")
+    return out
 
 
 def score_single(records, phases, points=POINTS):

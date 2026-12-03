@@ -171,6 +171,24 @@ class TestScore(unittest.TestCase):
         for k in ("Memorisation", "Generalisation", "Protection", "Retention", "Resilience"):
             self.assertAlmostEqual(m[k], .5, msg=k)
         self.assertAlmostEqual(m["Overall"], .5)
+        # no t_phase in these records: every checkpoint counts; the constant predictor is still .5
+        for k in ("Memorisation (whole phase)", "Generalisation (whole phase)", "Overall (whole phase)"):
+            self.assertAlmostEqual(m[k], .5, msg=k)
+
+    def test_whole_phase_uses_regular_checkpoints_after_the_points(self):
+        phases = [{"kind": "pretrain", "new": None}, {"kind": "intro", "new": [5, 6]}]
+
+        def rec(t_phase, n, acc5, acc6, mem5, mem6):
+            return {"phase": 1, "t_phase": t_phase, "n": {"5": n, "6": n}, "seen": [1, 2],
+                    "mem": {"5": mem5, "6": mem6}, "acc": {"1": 1.0, "2": 1.0, "5": acc5, "6": acc6}}
+
+        # early (the points): chance; late regular checkpoints (64, 128): learnt
+        recs = [rec(0, 0, .5, .5, None, None), rec(2, 1, .5, .5, .5, .5), rec(64, 32, 1.0, 1.0, 1.0, 1.0),
+                rec(128, 64, 1.0, 1.0, 1.0, 1.0)]
+        m = cifar.score(recs, phases, points=(1,))
+        self.assertAlmostEqual(m["Generalisation"], .5)                # n = 1: the early checkpoint only
+        self.assertAlmostEqual(m["Generalisation (whole phase)"], 1.0)  # checkpoints at 64 and 128
+        self.assertAlmostEqual(m["Memorisation (whole phase)"], 1.0)
 
 
 if __name__ == "__main__":
