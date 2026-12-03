@@ -52,6 +52,7 @@ def main():
     p.add_argument("--k", default="16,24,32")
     p.add_argument("--conditioning", default="none,centre,centre-scale,layernorm")
     p.add_argument("--per-class", type=int, default=100)
+    p.add_argument("--whiten-lambdas", default="0.1", help="for --conditioning whiten: shrinkage values")
     p.add_argument("--logit-weights", default="1", help="mask-key weight(s) of the logits part (MnistModel default 1)")
     p.add_argument("--alt-keys", default="", help="also score alternative key sources with the same encoder shape: "
                    "ltm_whiten (LTM features, PCA-whitened on the pre-training images), tokens_mean (the frozen "
@@ -96,15 +97,21 @@ def main():
         return stm.observation(out, torch.zeros(len(x), stm.model.bias_size))
 
     results = []
-    for H, k, cond, lw in itertools.product([int(v) for v in own.hidden.split(",")], [int(v) for v in own.k.split(",")],
-                                            own.conditioning.split(","), [float(v) for v in own.logit_weights.split(",")]):
+    conds = [(c, float(l)) for c in own.conditioning.split(",") if c for l in
+             (own.whiten_lambdas.split(",") if c == "whiten" else ["nan"])]
+    for H, k, (cond, wl), lw in itertools.product([int(v) for v in own.hidden.split(",")],
+                                                  [int(v) for v in own.k.split(",")], conds,
+                                                  [float(v) for v in own.logit_weights.split(",")]):
         a = copy.copy(args)
         a.stm_hidden, a.stm_sparsity, a.stm_conditioning = H, k, cond
+        a.stm_whiten_lambda = wl if cond == "whiten" else 0.1
         torch.manual_seed(args.seed)
         stm = build_stm(a, net, 2)
         m = stm.model
         with torch.no_grad():
-            if m.input_conditioner_first.uses_statistics():
+            if cond == "whiten":  # as CLSModel.fit_key_conditioning, on the pre-training classes (the buffer's)
+                m.input_conditioner_first.fit(first_obs(stm, x_tr[pre_rows]))
+            elif m.input_conditioner_first.uses_statistics():
                 obs = first_obs(stm, x_tr[pre_rows])
                 while not m.input_conditioner_first.is_frozen():
                     m.input_conditioner_first.update(obs)
@@ -120,7 +127,7 @@ def main():
         mask = lambda fa, fb: torch.from_numpy(np.isin(f_ev, fa)[:, None] & np.isin(f_ev, fb)[None, :])
         counts = torch.bincount(cl.flatten(), minlength=H)
         sp = torch.from_numpy(pred[:, None] == pred[None, :])
-        rec = {"H": H, "k": k, "density": k / H, "conditioning": cond, "logit_w": lw,
+        rec = {"H": H, "k": k, "density": k / H, "conditioning": cond, "whiten_lambda": wl, "logit_w": lw,
                "cells_used": float((counts > 0).float().mean()),
                "top_share": float(counts.max()) / len(f_ev),
                "J_within": float(J[same & off].mean()),

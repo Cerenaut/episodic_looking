@@ -80,6 +80,7 @@ class MnistModelConfig:
     input_stats_burnin_samples: int = 8000
     input_stats_freeze: bool = True
     input_stats_momentum: float = 0.001
+    input_whiten_lambda: float = 0.1  # "whiten" conditioning: shrinkage relative to the mean eigenvalue
 
     stm_layer_norm_affine: bool = True
     stm_output_bias: bool = True
@@ -240,7 +241,8 @@ class MnistModel:
                 burnin_samples=self.config.input_stats_burnin_samples,
                 freeze=self.config.input_stats_freeze,
                 momentum=self.config.input_stats_momentum,
-                device=self.device)
+                device=self.device,
+                whiten_lambda=self.config.input_whiten_lambda)
         self.input_conditioner_all = conditioner()
         self.input_conditioner_first = conditioner()
 

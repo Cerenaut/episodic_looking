@@ -116,7 +116,10 @@ def build_parser(description=__doc__):
     p.add_argument("--stm-actor-scale", type=float, default=0.01)
     p.add_argument("--stm-actor-updates", type=int, default=1)
     p.add_argument("--stm-mask-key", default="first", choices=["first", "current", "history"])
-    p.add_argument("--stm-conditioning", default="none", choices=["none", "centre", "centre-scale", "layernorm"])
+    p.add_argument("--stm-conditioning", default="none", choices=["none", "centre", "centre-scale", "layernorm", "whiten"],
+                   help="whiten (Dave 4 Dec 2026): ZCA whitening of the mask key with shrinkage --stm-whiten-lambda, "
+                        "fitted on the LTM's buffer when the STM comes online and after each STM reset (cls)")
+    p.add_argument("--stm-whiten-lambda", type=float, default=0.1)
     p.add_argument("--stm-no-value-input", action="store_true", help="actor does not see the critic's values")
     p.add_argument("--stm-eval-bias", default="mean", choices=["mean", "sample"])
     p.add_argument("--stm-repeats", type=int, default=1, help="r: independent episodes per live sample")
@@ -330,6 +333,7 @@ def build_stm(args, net, num_classes):
         log_weight=args.stm_log_weight, loss_actor_scale=args.stm_actor_scale, actor_updates=args.stm_actor_updates,
         num_classes=num_classes, policy_std=args.stm_policy_std, eval_bias=args.stm_eval_bias,
         actor_value_input=not args.stm_no_value_input, input_conditioning=args.stm_conditioning,
+        input_whiten_lambda=getattr(args, "stm_whiten_lambda", 0.1),
         mask_key=args.stm_mask_key, recruit_rate=args.stm_recruit_rate, recruit_idle_steps=args.stm_recruit_idle,
         recruit_prob=args.stm_recruit_prob, stm_critic_sparse_init=args.stm_sparse_init in ("critic", "both"),
         stm_actor_sparse_init=args.stm_sparse_init in ("actor", "both"), step_input=args.stm_step_input, class_bonus=args.stm_class_bonus, seed=args.seed)

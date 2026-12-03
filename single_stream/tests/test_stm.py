@@ -788,3 +788,45 @@ class TestEligibilityTrace(unittest.TestCase):
             self.assertEqual(cls.ltm.buffer.written, ltm_writes, msg=to)
             # 2 unrewarded single episodes + the rewarded sample's 2 repeats + 2 repeats for each credited sample (STM)
             self.assertEqual(cls.live_episodes, 2 + 2 + 2 * extra_live, msg=to)
+
+
+class TestWhitenConditioning(unittest.TestCase):
+
+    def test_whiten_shrinkage(self):
+        from util.input_conditioner import InputConditioner
+        torch.manual_seed(0)
+        x = torch.randn(2000, 6) @ torch.tensor([[3.0, 1, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0], [0, 0, 1, 0, 0, 0],
+                                                 [0, 0, 0, .1, 0, 0], [0, 0, 0, 0, 1, 0], [0, 0, 0, 0, 0, 1]]) + 5.0
+        c = InputConditioner([6], "whiten", burnin_samples=0, whiten_lambda=1e-6)
+        torch.testing.assert_close(c(x), x)  # before a fit: the identity
+        c.fit(x)
+        y = c(x)
+        torch.testing.assert_close(y.mean(0), torch.zeros(6), atol=1e-4, rtol=0)
+        torch.testing.assert_close(torch.cov(y.T), torch.eye(6), atol=0.02, rtol=0)  # fully whitened
+        big = InputConditioner([6], "whiten", burnin_samples=0, whiten_lambda=1e4)
+        big.fit(x)
+        z = big(x)
+        cz = torch.corrcoef(z.T)
+        cx = torch.corrcoef(x.T)
+        torch.testing.assert_close(cz, cx, atol=1e-3, rtol=0)  # large shrinkage: a scaled centring, correlations kept
+        self.assertFalse(c.update(x))  # no online statistics
+
+    def test_cls_fits_on_online_and_after_reset(self):
+        net, stm = make_stm(steps=2, history=2, input_conditioning="whiten")
+        buffer = PriorityBuffer(50, part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long)))
+        ltm = BufferedReplayLTM(net, lr=0.01, buffer=buffer, batch=4, period=4)
+        initial = copy.deepcopy(stm.model)
+        factory = lambda: RLSTM(net, copy.deepcopy(initial), steps=2)
+        cls = CLSModel(ltm, stm, repeats=1, reset_on_sleep=True, stm_factory=factory, stm_delay=3)
+        for i in range(3):
+            cls.observe(torch.rand(1, 49 * 8), torch.tensor([i % 10]))
+        self.assertEqual(cls.key_fits, 0)
+        cls.predict(torch.rand(2, 49 * 8))          # first online use: fitted on the LTM's buffer
+        self.assertEqual(cls.key_fits, 1)
+        w = cls.stm.model.input_conditioner_first.whiten_matrix.clone()
+        self.assertFalse(torch.equal(w, torch.eye(len(w))))
+        for i in range(6):                            # sleeps at exposures 4 and 8 reset the STM: refitted each time
+            cls.observe(torch.rand(1, 49 * 8), torch.tensor([i % 10]))
+        self.assertEqual(cls.resets, 2)
+        self.assertEqual(cls.key_fits, 3)
+        self.assertFalse(torch.equal(cls.stm.model.input_conditioner_first.whiten_matrix, torch.eye(len(w))))

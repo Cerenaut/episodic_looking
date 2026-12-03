@@ -772,6 +772,7 @@ class CLSModel(StreamModel):
             self.exposures += len(x)
             return self.ltm.observe(x, y)
         self.exposures += len(x)
+        self._ensure_key_fit()
         with side_context(self.side):
             pred = self._live(x, y)
             self.replay_pending += self.replay_ratio
@@ -782,6 +783,28 @@ class CLSModel(StreamModel):
         self.ltm.observe(x, y)
         self._after_ltm(before)
         return pred
+
+    def fit_key_conditioning(self):
+        """With "whiten" conditioning (Dave 4 Dec 2026): fit the STM's conditioners on the first observations of the
+        samples in the LTM's buffer (its current contents; no labels used). Called when the STM comes online and
+        after each reset, so the address tracks the LTM's features. A no-op for the other methods."""
+        m = self.stm.model
+        if m.config.input_conditioning != "whiten":
+            return
+        buf = self.ltm.buffer
+        x, _ = buf.unpack(buf.buf[:buf.size])
+        with torch.no_grad():
+            out = self.stm._ltm(x, None)
+            obs = self.stm.observation(out, torch.zeros(len(x), m.bias_size))
+        m.input_conditioner_first.fit(obs)
+        m.input_conditioner_all.fit(obs)
+        self.key_fits += 1
+
+    key_fits = 0
+
+    def _ensure_key_fit(self):
+        if self.key_fits == 0:
+            self.fit_key_conditioning()
 
     def record_utilisation(self):
         """Diagnostics (Dave 3 Dec 2026, clique diversity): the current STM's cell usage over its lifetime (actor and
@@ -802,6 +825,8 @@ class CLSModel(StreamModel):
             self.stm_episodes_before += self.stm.episodes
             with side_context(self.side):
                 self.stm = self.stm_factory()
+            if self.key_fits:
+                self.fit_key_conditioning()
             self.resets += 1
             self.last_reset = self.exposures
 
@@ -809,6 +834,7 @@ class CLSModel(StreamModel):
     def predict(self, x):
         if not self.online:
             return self.ltm.predict(x)
+        self._ensure_key_fit()  # the first checkpoint after the pre-training comes before the first online exposure
         return self.stm.episode(x)["logits"][-1]
 
     @torch.no_grad()
@@ -816,6 +842,7 @@ class CLSModel(StreamModel):
         if not self.online:
             logits = self.ltm.predict(x)
             return {"stm": logits, "ltm": logits}
+        self._ensure_key_fit()
         logits = self.stm.episode(x)["logits"]
         return {"stm": logits[-1], "ltm": logits[0]}
 
@@ -874,6 +901,7 @@ class CLSModel(StreamModel):
         if not self.online:
             raise ValueError("the sparse-reward task starts when the STM is online (after the dense pre-training)")
         self.exposures += len(x)
+        self._ensure_key_fit()
         with side_context(self.side):
             with torch.no_grad():
                 logits = self.stm.episode(x)["logits"][-1]
