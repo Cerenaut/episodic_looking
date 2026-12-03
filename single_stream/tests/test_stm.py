@@ -733,3 +733,58 @@ class TestRewardTask(unittest.TestCase):
         self.assertEqual(ring.written, 0)
         # the first rewarded sample thinks with both stores empty (its replays are skipped); the second has 2
         self.assertEqual(cls.replay_episodes, 2)
+
+
+class TestEligibilityTrace(unittest.TestCase):
+
+    def test_credits_previous_unused_samples_once(self):
+        from single_stream.models import EligibilityTrace
+        tr = EligibilityTrace(2, [1.0, 1.0], seed=0)
+        xs = [torch.full((1, 3), float(i)) for i in range(6)]
+        self.assertEqual(tr.step(xs[0], 0, None), [])
+        self.assertEqual(tr.step(xs[1], 0, None), [])
+        out = tr.step(xs[2], 1, torch.tensor([1]))          # credits 1 and 0
+        self.assertEqual([float(x[0, 0]) for x, _ in out], [1.0, 0.0])
+        self.assertTrue(all(int(y[0]) == 1 for _, y in out))
+        out = tr.step(xs[3], 1, torch.tensor([0]))          # 2 was rewarded, 1 already credited: nothing
+        self.assertEqual(out, [])
+        tr.step(xs[4], 0, None)
+        out = tr.step(xs[5], 1, torch.tensor([0]))          # 4 credited; 3 was rewarded
+        self.assertEqual([float(x[0, 0]) for x, _ in out], [4.0])
+        self.assertEqual(tr.credited, 3)
+
+    def test_weights_are_credit_probabilities(self):
+        from single_stream.models import EligibilityTrace
+        tr = EligibilityTrace(2, [1.0, 0.0], seed=0)
+        tr.step(torch.zeros(1, 3), 0, None); tr.step(torch.ones(1, 3), 0, None)
+        out = tr.step(torch.ones(1, 3) * 2, 1, torch.tensor([1]))
+        self.assertEqual([float(x[0, 0]) for x, _ in out], [1.0])  # lag 2 has weight 0
+
+    def _ltm(self, net):
+        buffer = PriorityBuffer(50, part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long)))
+        return BufferedReplayLTM(net, lr=0.01, buffer=buffer, batch=4, period=4)
+
+    def test_ltm_alone_stores_credited_samples(self):
+        from single_stream.models import EligibilityTrace
+        net, _ = make_stm()
+        ltm = self._ltm(net)
+        ltm.elig = EligibilityTrace(2, [1.0, 1.0], seed=0)
+        gen = torch.Generator().manual_seed(0)
+        for r in [0, 0, 1, 0]:
+            ltm.observe_reward(torch.rand(1, 49 * 8), lambda act, r=r: r, gen)
+        self.assertEqual(ltm.buffer.written, 1 + 2)
+
+    def test_cls_trace_targets(self):
+        from single_stream.models import EligibilityTrace
+        for to, ltm_writes, extra_live in (("stm", 1, 2), ("ltm", 3, 0), ("both", 3, 2)):
+            net, stm = make_stm(steps=2, history=2)
+            cls = CLSModel(self._ltm(net), stm, repeats=2, interleave=0)
+            cls.enable_reward_task(RingBuffer(20, part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long)),
+                                              seed=0), store_p=0.0, seed=0)
+            cls.enable_trace(EligibilityTrace(2, [1.0, 1.0], seed=0), to)
+            gen = torch.Generator().manual_seed(0)
+            for r in [0, 0, 1]:
+                cls.observe_reward(torch.rand(1, 49 * 8), lambda act, r=r: r, gen)
+            self.assertEqual(cls.ltm.buffer.written, ltm_writes, msg=to)
+            # 2 unrewarded single episodes + the rewarded sample's 2 repeats + 2 repeats for each credited sample (STM)
+            self.assertEqual(cls.live_episodes, 2 + 2 + 2 * extra_live, msg=to)

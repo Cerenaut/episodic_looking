@@ -3,6 +3,7 @@ Stream models. The task harness treats every model as a black box: it calls obse
 and predict(x) for evaluation. Gradient steps per exposure, replay and any other memory mechanism are internal.
 Models never receive group, cluster or task-switch information.
 """
+import collections
 import contextlib
 
 import torch
@@ -486,6 +487,40 @@ def sample_action(logits, gen):
     return torch.multinomial(F.softmax(logits, dim=1), 1, generator=gen)[:, 0]
 
 
+class EligibilityTrace:
+    """
+    Backward credit for the sparse-reward task (Dave 3 Dec 2026: an inductive bias for temporal correlation; samples
+    just before a rewarded one are assumed to share its label). Keeps the last `window` samples (image, rewarded or
+    already credited). On a reward, the sample k steps back (k = 1..window) is credited with the rewarded label with
+    probability weights[k - 1] (its expected weight), unless it was itself rewarded or already credited. The model
+    decides where the credited samples go (the STM, the LTM's buffer or both). No boundary or cluster information is
+    used: only the order of the samples and the rewards.
+    """
+
+    def __init__(self, window, weights, seed):
+        if window < 1 or len(weights) != window:
+            raise ValueError("one weight per lag 1..window")
+        self.window = window
+        self.weights = list(weights)
+        self.recent = collections.deque(maxlen=window)  # [image, used] (used: rewarded or credited)
+        self.gen = torch.Generator().manual_seed(seed)
+        self.credited = 0
+
+    def step(self, x, rewarded, label):
+        """Record the current sample; if it was rewarded, return [(image, label)] for the credited earlier samples."""
+        out = []
+        if rewarded:
+            for k, item in enumerate(reversed(self.recent), start=1):
+                if item[1]:
+                    continue
+                if torch.rand(1, generator=self.gen).item() < self.weights[k - 1]:
+                    item[1] = True
+                    out.append((item[0], label))
+        self.recent.append([x, bool(rewarded)])
+        self.credited += len(out)
+        return out
+
+
 class BufferedReplayLTM(StreamModel):
     """
     The replay-only LTM with a pluggable buffer (single_stream/buffers.py). Each exposure is offered to the buffer
@@ -559,8 +594,13 @@ class BufferedReplayLTM(StreamModel):
         r = reward_fn(int(a[0]))
         if r:
             self.buffer.write((x, a), self.novelty(logits, a))
+        if self.elig is not None:
+            for xn, yn in self.elig.step(x, r, a):
+                self.buffer.write((xn, yn), self.novelty(self.predict(xn), yn))
         self.advance(len(x))
         return a, r
+
+    elig = None  # an EligibilityTrace: credited samples go into the buffer (the LTM alone's pseudo-labels)
 
     @torch.no_grad()
     def predict(self, x):
@@ -787,6 +827,13 @@ class CLSModel(StreamModel):
         self.task_gen = torch.Generator().manual_seed(seed)
 
     unrewarded = None
+    elig = None
+    trace_to = None  # "stm": the STM thinks on credited samples; "ltm": they go into the LTM's buffer; "both"
+
+    def enable_trace(self, trace, to):
+        if to not in ("stm", "ltm", "both"):
+            raise ValueError("trace_to: stm, ltm or both")
+        self.elig, self.trace_to = trace, to
 
     def _replay_reward_task(self):
         n_l, n_u = self.ltm.buffer.size, self.unrewarded.size
@@ -820,8 +867,12 @@ class CLSModel(StreamModel):
                 logits = self.stm.episode(x)["logits"][-1]
             a = sample_action(logits, gen)
             r = reward_fn(int(a[0]))
+            credited = self.elig.step(x, r, a) if self.elig is not None else []
             if r:
                 self._live(x, a)
+                if self.trace_to in ("stm", "both"):
+                    for xn, yn in credited:
+                        self._live(xn, yn)  # thinks on a credited sample as on a rewarded one
             else:
                 self.stm.episode(x, learn=True, zero_for=a, generator=self.task_gen)
                 self.live_episodes += 1
@@ -834,6 +885,9 @@ class CLSModel(StreamModel):
         before = self.ltm.updates
         if r:
             self.ltm.buffer.write((x, a), self.ltm.novelty(self.ltm.predict(x), a))
+        if self.trace_to in ("ltm", "both"):
+            for xn, yn in credited:
+                self.ltm.buffer.write((xn, yn), self.ltm.novelty(self.ltm.predict(xn), yn))
         self.ltm.advance(len(x))
         self._after_ltm(before)
         return a, r

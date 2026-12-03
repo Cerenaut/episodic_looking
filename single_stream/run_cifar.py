@@ -52,6 +52,13 @@ def parse_args(argv=None):
     g.add_argument("--store-unrewarded", type=float, default=0.125,
                    help="cls: probability an unrewarded sample is kept for STM replay")
     g.add_argument("--unrewarded-capacity", type=int, default=500, help="cls: the unrewarded samples' FIFO size")
+    g.add_argument("--trace-window", type=int, default=0,
+                   help="eligibility trace (Dave 3 Dec 2026): on a reward, credit the previous this many samples with "
+                        "the rewarded label (0: off)")
+    g.add_argument("--trace-weights", default="1,0.5", help="per lag 1..window: probability a sample is credited")
+    g.add_argument("--trace-to", default="stm", choices=("stm", "ltm", "both"),
+                   help="cls: where credited samples go (the STM thinks on them; the LTM's buffer stores them); "
+                        "buffered (LTM alone): always the buffer")
     args = p.parse_args(argv)
     if args.reward_p is not None:
         if not args.paired:
@@ -121,6 +128,14 @@ def main(argv=None):
         from single_stream.buffers import RingBuffer, part_specs
         model.enable_reward_task(RingBuffer(args.unrewarded_capacity, part_specs(train.x[:1], train.y[:1]),
                                             seed=args.seed + 2), args.store_unrewarded, 30_000 + args.seed)
+    if task and args.trace_window > 0:
+        from single_stream.models import EligibilityTrace
+        weights = [float(v) for v in args.trace_weights.split(",")][:args.trace_window]
+        trace = EligibilityTrace(args.trace_window, weights, 40_000 + args.seed)
+        if args.model == "cls":
+            model.enable_trace(trace, args.trace_to)
+        else:
+            model.elig = trace
     log(f"pair {pair} ({data['coarse_names'][pair[0]]} vs {data['coarse_names'][pair[1]]})  seed {args.seed}  "
         f"c {args.cluster_size}  order {sched['order']}  stream {len(stream)} (pre-training {pretrain_len})  "
         f"eval {args.eval_split} {len(evals)}  sha256 {sched['stream_sha256'][:12]}  memory {model.memory_values() / 1e6:.2f}M")
@@ -217,6 +232,9 @@ def main(argv=None):
     if task:
         np.savez(os.path.join(args.out, "steps.npz"), **{k: np.array(v) for k, v in steps.items()})
         summary["reward_task"] = cifar.reward_task_metrics(steps, sched["phases"])
+        tr = getattr(model, "elig", None)
+        if tr is not None:
+            summary["reward_task"]["trace_credited"] = tr.credited
         log("reward task " + json.dumps({k: round(v, 4) for k, v in summary["reward_task"]["intro_mean"].items()}))
     with open(os.path.join(args.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
