@@ -924,3 +924,19 @@ class TestTokenKey(unittest.TestCase):
         self.assertEqual(cls.key_fits, 1)
         w = cls.stm.model.token_conditioner.whiten_matrix
         self.assertFalse(torch.equal(w, torch.eye(len(w))))
+
+
+class TestNoUnrewardedLearning(unittest.TestCase):
+
+    def test_learn_zeros_off(self):
+        net, stm = make_stm(steps=2, history=2)
+        spec = part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long))
+        ltm = BufferedReplayLTM(net, lr=0.01, buffer=PriorityBuffer(50, spec), batch=4, period=4)
+        cls = CLSModel(ltm, stm, repeats=2)
+        cls.enable_reward_task(RingBuffer(20, spec, seed=0), store_p=1.0, seed=0)
+        cls.learn_zeros = False
+        gen = torch.Generator().manual_seed(0)
+        for r in [0, 0, 1, 0]:
+            cls.observe_reward(torch.rand(1, 49 * 8), lambda act, r=r: r, gen)
+        self.assertEqual(cls.unrewarded.written, 0)
+        self.assertEqual(cls.live_episodes, 2)  # only the rewarded sample's repeats

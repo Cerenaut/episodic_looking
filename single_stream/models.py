@@ -901,6 +901,7 @@ class CLSModel(StreamModel):
         self.task_gen = torch.Generator().manual_seed(seed)
 
     unrewarded = None
+    learn_zeros = True  # ablation (Dave 5 Dec 2026): False = the STM ignores unrewarded samples (no update, no store)
     elig = None
     trace_to = None  # "stm": the STM thinks on credited samples; "ltm": they go into the LTM's buffer; "both"
 
@@ -953,7 +954,7 @@ class CLSModel(StreamModel):
                 if self.trace_to in ("stm", "both"):
                     for xn, yn in credited:
                         self._live(xn, yn)  # thinks on a credited sample as on a rewarded one
-            else:
+            elif self.learn_zeros:
                 self.stm.episode(x, learn=True, zero_for=a, generator=self.task_gen, prev=prev)
                 self.live_episodes += 1
                 if torch.rand(1, generator=self.task_gen).item() < self.store_p:

@@ -52,6 +52,8 @@ def parse_args(argv=None):
     g.add_argument("--store-unrewarded", type=float, default=0.125,
                    help="cls: probability an unrewarded sample is kept for STM replay")
     g.add_argument("--unrewarded-capacity", type=int, default=500, help="cls: the unrewarded samples' FIFO size")
+    g.add_argument("--no-unrewarded-learning", action="store_true",
+                   help="cls ablation: the STM neither learns from nor stores unrewarded samples")
     g.add_argument("--trace-window", type=int, default=0,
                    help="eligibility trace (Dave 3 Dec 2026): on a reward, credit the previous this many samples with "
                         "the rewarded label (0: off)")
@@ -129,6 +131,8 @@ def main(argv=None):
         extra = (train.x[:1],) if args.stm_context_images else ()  # the paired STM stores each sample's predecessor
         model.enable_reward_task(RingBuffer(args.unrewarded_capacity, part_specs(train.x[:1], train.y[:1], *extra),
                                             seed=args.seed + 2), args.store_unrewarded, 30_000 + args.seed)
+    if task and args.model == "cls" and args.no_unrewarded_learning:
+        model.learn_zeros = False
     if task and args.trace_window > 0:
         from single_stream.models import EligibilityTrace
         weights = [float(v) for v in args.trace_weights.split(",")][:args.trace_window]
