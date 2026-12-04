@@ -896,3 +896,31 @@ class TestFreezeSharedAndContextKey(unittest.TestCase):
         a2 = stm2.episode(x, prev=torch.rand(1, 49 * 8))["active_actor"][0]
         b2 = stm2.episode(x, prev=torch.rand(1, 49 * 8))["active_actor"][0]
         self.assertFalse(torch.equal(a2, b2))
+
+
+class TestTokenKey(unittest.TestCase):
+    """mask_key_source tokens (Dave 4 Dec 2026): the clique address is the frozen input tokens, not LTM features."""
+
+    def test_clique_depends_on_tokens_not_on_ltm(self):
+        net, stm = make_stm(steps=2, history=2, mask_key_source="tokens", token_key_size=8)
+        x = torch.rand(3, 49 * 8)
+        a = stm.episode(x)["active_actor"][0]
+        torch.testing.assert_close(a, stm.model.token_cliques(stm.token_key(x))[0])
+        with torch.no_grad():                         # change the LTM: the address stays the same
+            for p in net.parameters():
+                p.add_(torch.randn_like(p) * 0.5)
+        torch.testing.assert_close(stm.episode(x)["active_actor"][0], a)
+        stm.episode(x[:1], torch.tensor([2]), learn=True)  # learning runs
+
+    def test_cls_fits_token_whitening(self):
+        net, stm = make_stm(steps=2, history=2, mask_key_source="tokens", token_key_size=8,
+                            input_conditioning="whiten")
+        buffer = PriorityBuffer(50, part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long)))
+        ltm = BufferedReplayLTM(net, lr=0.01, buffer=buffer, batch=4, period=4)
+        cls = CLSModel(ltm, stm, repeats=1, stm_delay=3)
+        for i in range(3):
+            cls.observe(torch.rand(1, 49 * 8), torch.tensor([i % 10]))
+        cls.predict(torch.rand(2, 49 * 8))
+        self.assertEqual(cls.key_fits, 1)
+        w = cls.stm.model.token_conditioner.whiten_matrix
+        self.assertFalse(torch.equal(w, torch.eye(len(w))))

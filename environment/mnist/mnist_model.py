@@ -66,7 +66,12 @@ class MnistModelConfig:
 
     num_classes: int = 0
     context_images: int = 0  # Dave 4 Dec 2026: 1 = the STM also sees a context image (features, logits) each step
-    mask_key_context_weight: float = 1.0  # weight of the context image's parts in the mask key (0: current image only)
+    mask_key_context_weight: float = 1.0
+    # Dave 4 Dec 2026: "tokens" = the clique key is the frozen preprocessor tokens averaged over positions (size
+    # token_key_size), conditioned by input_conditioning (e.g. whiten): a stable address that does not drift with the
+    # LTM's features. The policy's input is unchanged (the LTM observations).
+    mask_key_source: str = "observation"
+    token_key_size: int = 0  # weight of the context image's parts in the mask key (0: current image only)
     policy_std: float | None = 0.5
     eval_bias: str = "mean"  # "mean" or "sample" at evaluation
     actor_value_input: bool = True  # the critic's values of the history steps are part of the actor's input
@@ -201,6 +206,20 @@ class MnistModel:
         self.value_input_size = self.config.history_size if self.config.actor_value_input else 0
         self.context_size = 1 if self.config.step_input else 0
         key_size = self.create_input_conditioning()
+        self.token_conditioner = None
+        if self.config.mask_key_source == "tokens":
+            if self.config.token_key_size <= 0:
+                raise ValueError("mask_key_source tokens needs token_key_size")
+            key_size = self.config.token_key_size
+            self.token_conditioner = InputConditioner(
+                part_sizes=[key_size], method=self.config.input_conditioning,
+                burnin_samples=self.config.input_stats_burnin_samples, freeze=self.config.input_stats_freeze,
+                momentum=self.config.input_stats_momentum, device=self.device,
+                whiten_lambda=self.config.input_whiten_lambda)
+            if self.config.recruit_rate > 0:
+                raise ValueError("recruitment uses the observation key; not with mask_key_source tokens")
+        elif self.config.mask_key_source != "observation":
+            raise ValueError(f"Unknown mask key source: {self.config.mask_key_source}")
 
         num_terms = 2 if self.config.policy_std is None else 1  # mean (+ log std)
         self.policy_config = PolicyConfig(action_type=PolicyUtil.ACTION_TYPE_CONTINUOUS,
@@ -293,6 +312,11 @@ class MnistModel:
         return key, model_input
 
     # Forward passes ---------------------------------------------------------------------------------------------
+
+    def token_cliques(self, token_key: torch.Tensor):
+        """mask_key_source tokens: (actor cliques, critic cliques) [B, k] from the token key [B, token_key_size]."""
+        key = self.token_conditioner(token_key)
+        return self.model_actor.encode(key), self.model_critic.encode(key)
 
     def do_model(self, model, input: torch.Tensor, extra: torch.Tensor | None = None,
                  active: torch.Tensor | None = None):

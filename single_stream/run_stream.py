@@ -120,6 +120,9 @@ def build_parser(description=__doc__):
                    help="whiten (Dave 4 Dec 2026): ZCA whitening of the mask key with shrinkage --stm-whiten-lambda, "
                         "fitted on the LTM's buffer when the STM comes online and after each STM reset (cls)")
     p.add_argument("--stm-whiten-lambda", type=float, default=0.1)
+    p.add_argument("--stm-key-source", default="observation", choices=["observation", "tokens"],
+                   help="tokens (Dave 4 Dec 2026): the STM's clique address from the frozen preprocessor tokens "
+                        "(averaged over positions), conditioned by --stm-conditioning; the policy input is unchanged")
     p.add_argument("--stm-context-key-weight", type=float, default=1.0,
                    help="paired STM: weight of the context image in the clique key (0: the key is the current image)")
     p.add_argument("--stm-freeze-shared", action="store_true",
@@ -348,6 +351,8 @@ def build_stm(args, net, num_classes):
         input_whiten_lambda=getattr(args, "stm_whiten_lambda", 0.1),
         context_images=getattr(args, "stm_context_images", 0),
         mask_key_context_weight=getattr(args, "stm_context_key_weight", 1.0),
+        mask_key_source=getattr(args, "stm_key_source", "observation"),
+        token_key_size=net.token_size if getattr(args, "stm_key_source", "observation") == "tokens" else 0,
         mask_key=args.stm_mask_key, recruit_rate=args.stm_recruit_rate, recruit_idle_steps=args.stm_recruit_idle,
         recruit_prob=args.stm_recruit_prob, stm_critic_sparse_init=args.stm_sparse_init in ("critic", "both"),
         stm_actor_sparse_init=args.stm_sparse_init in ("actor", "both"), step_input=args.stm_step_input, class_bonus=args.stm_class_bonus, seed=args.seed)

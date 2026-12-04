@@ -807,6 +807,10 @@ class CLSModel(StreamModel):
             return
         buf = self.ltm.buffer
         x, _, prev = self._split(buf.unpack(buf.buf[:buf.size]))
+        if m.token_conditioner is not None:  # token address: fitted on the buffer's tokens (frozen features)
+            m.token_conditioner.fit(self.stm.token_key(x))
+            self.key_fits += 1
+            return
         with torch.no_grad():
             out = self.stm._ltm(x, None)
             out_prev = self.stm._ltm(prev if prev is not None else x, None) if self.paired else None

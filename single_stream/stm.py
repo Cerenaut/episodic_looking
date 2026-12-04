@@ -114,6 +114,10 @@ class RLSTM:
         groups["critic"] = list(self.model.model_critic.parameters())
         return groups
 
+    def token_key(self, x):
+        """The frozen preprocessor tokens of x [B, num_tokens * token_size], averaged over positions: [B, token_size]."""
+        return x.reshape(len(x), self.ltm.num_tokens, self.ltm.token_size).mean(1)
+
     def observation(self, out, bias, out_prev=None):
         """[features, bias, logits] of the current image; with a context image, then its [features, logits]."""
         parts = [out["features"], bias, out["logits"]]
@@ -161,6 +165,9 @@ class RLSTM:
         history = ObservationHistory(ObservationHistoryConfig(batch_size=B, history_size=H,
                                                               observation_size=self.model.observation_size))
         bias = torch.zeros(B, self.model.bias_size)
+        tok_a = tok_c = None
+        if cfg.mask_key_source == "tokens" and cfg.encoder_sparsity > 0:  # the address: the input tokens (stable)
+            tok_a, tok_c = self.model.token_cliques(self.token_key(x))
         paired = bool(cfg.context_images)
         if paired and prev is None:
             prev = x
@@ -180,9 +187,11 @@ class RLSTM:
                 inp = self._input(history)
                 ctx = torch.full((B, 1), (T - t) / T) if cfg.step_input else None
                 cached = fixed_key and t > 0
-                v, kc, ac = self.model.do_critic(inp, ctx, active=active_c[0] if cached else None)
+                v, kc, ac = self.model.do_critic(inp, ctx, active=tok_c if tok_c is not None else
+                                                 (active_c[0] if cached else None))
                 value_window = torch.cat([value_window[:, 1:], v.detach()[:, None]], dim=1)
-                policy, ka, aa = self.model.do_actor(inp, value_window, ctx, active=active_a[0] if cached else None)
+                policy, ka, aa = self.model.do_actor(inp, value_window, ctx, active=tok_a if tok_a is not None else
+                                                     (active_a[0] if cached else None))
                 a = policy.sample if sample else policy.mean.detach()
                 a = a.detach()
                 bias = bias + a if self.incremental else a   # bias applied (cumulative if incremental)
