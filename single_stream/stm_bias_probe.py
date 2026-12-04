@@ -36,6 +36,7 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--steps", type=int, default=128, help="exposures of the first pair before probing")
     p.add_argument("--per-class", type=int, default=100)
+    p.add_argument("--refit", action="store_true", help="refit the key whitening on the current LTM buffer before probing")
     own, rest = p.parse_known_args()
     args = parse_args(rest + ["--out", own.out])
     os.makedirs(own.out, exist_ok=True)
@@ -63,6 +64,8 @@ def main():
         r = row_of[int(idx)]
         model.observe(x_tr[r:r + 1], y_tr[r:r + 1])
 
+    if own.refit:
+        model.fit_key_conditioning()
     new = sched["phases"][1]["new"]
     rng = np.random.default_rng(0)
     groups = {"old": sched["pretrain"], "new": list(new)}
@@ -74,7 +77,7 @@ def main():
     hook = last.register_forward_hook(lambda mod, inp, out: captured.__setitem__("h", inp[0].detach()))
     used = actor.active_count > 0
     res = {"steps": own.steps, "stm_episodes": stm.episodes, "cells_used": float(used.float().mean())}
-    biases = {}
+    biases, cliques = {}, {}
     for name, fs in groups.items():
         ev = np.concatenate([rng.choice(va[fine[va] == f], own.per_class, replace=False) for f in fs])
         x = featurize(pre, x_file[ev])
@@ -90,6 +93,7 @@ def main():
         cell_norm = contrib.norm(dim=2)                          # [B, H]
         summed = contrib.sum(1)                                  # [B, out]
         biases[name] = bias
+        cliques[name] = cl
         res[name] = {
             "acc_sys": float(sys_ok.mean()), "acc_ltm": float(ltm_ok.mean()),
             "flip": float((logits[-1].argmax(1) != logits[0].argmax(1)).float().mean()),
@@ -98,6 +102,13 @@ def main():
             "out_bias_norm": float(last.bias.norm()), "cells_sum_norm": float(summed.norm(dim=1).mean()),
             "top_cell_share": float((cell_norm.max(1).values / cell_norm.sum(1).clamp_min(1e-9)).mean()),
         }
+    def jac(a, b):
+        A = torch.zeros(len(a), used.numel()).scatter_(1, a, 1.0)
+        B = torch.zeros(len(b), used.numel()).scatter_(1, b, 1.0)
+        inter = A @ B.T
+        return float((inter / (2 * a.shape[1] - inter)).mean())
+    res["J_old_new"] = jac(cliques["old"], cliques["new"])
+    res["J_old_old"] = jac(cliques["old"], cliques["old"])
     mean_new = biases["new"].mean(0)
     for name in groups:
         res[name]["cos_new"] = float(torch.nn.functional.cosine_similarity(biases[name], mean_new[None]).mean())
