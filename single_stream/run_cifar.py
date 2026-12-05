@@ -65,8 +65,8 @@ def parse_args(argv=None):
     if args.reward_p is not None:
         if not args.paired:
             p.error("--reward-p needs --paired")
-        if args.model not in ("buffered", "cls"):
-            p.error("--reward-p is implemented for --model buffered and cls")
+        if args.model not in ("buffered", "cls", "head"):
+            p.error("--reward-p is implemented for --model buffered, cls and head")
     return args
 
 

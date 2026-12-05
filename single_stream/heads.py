@@ -285,5 +285,40 @@ class HeadModel(StreamModel):
             self.resets += 1
         return pred
 
+    def observe_reward(self, x, reward_fn, gen=None):
+        """Sparse-reward task (Dave 5 Dec 2026), as the LTM alone's rule: the answer is the model's own (argmax of the
+        head, or of the LTM while the head is empty; no sampling, as in classification, so `gen` is unused);
+        reward_fn(answer) -> 1 or 0. A rewarded sample is learnt with its answer as the label (the head fits it, the
+        LTM's buffer stores it); an unrewarded one is not. The head's replay from the buffer, the LTM's sleeps and the
+        head resets run as in observe. Returns (answer [1], reward)."""
+        if not self.online:
+            raise ValueError("the sparse-reward task starts when the head is online (after the dense pre-training)")
+        self.exposures += len(x)
+        with side_context(self.side):
+            a = self.predict(x).argmax(1)
+            r = reward_fn(int(a[0]))
+            f = self._features(x)
+            self.head.observe_input(f)
+            if r:
+                for _ in range(self.repeats):
+                    self.head.fit(f, a)
+            self.replay_pending += self.replay
+            if self.ltm.buffer.written == 0:
+                self.replay_pending = 0.0
+            while self.replay_pending >= 1:
+                self.replay_pending -= 1
+                parts, _ = self.ltm.buffer.sample(1, generator=self.side and self.side.gen)
+                self.head.fit(self._features(parts[0]), parts[1])
+        before = self.ltm.updates
+        if r:
+            self.ltm.buffer.write((x, a), self.ltm.novelty(self.ltm.predict(x), a))
+        self.ltm.advance(len(x))
+        if self.reset_on_sleep and self.ltm.updates > before:
+            new = copy.deepcopy(self.initial)
+            new.inherit(self.head)
+            self.head = new
+            self.resets += 1
+        return a, r
+
     def memory_values(self):
         return self.ltm.memory_values() + self.head.num_values()

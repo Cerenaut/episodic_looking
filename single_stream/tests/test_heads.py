@@ -187,3 +187,25 @@ class TestSideRNG(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHeadRewardTask(unittest.TestCase):
+
+    def test_knn_stores_only_rewarded_answers(self):
+        import torch
+        from single_stream.heads import HeadModel, KNNHead
+        from single_stream.models import BufferedReplayLTM
+        from single_stream.buffers import PriorityBuffer, part_specs
+        from model.transformer import BiasableTransformer
+        torch.manual_seed(0)
+        net = BiasableTransformer(num_tokens=49, token_size=8, num_classes=2, d_model=16, heads=2, bias_mode="what")
+        spec = part_specs(torch.rand(1, 49 * 8), torch.zeros(1, dtype=torch.long))
+        ltm = BufferedReplayLTM(net, lr=0.01, buffer=PriorityBuffer(50, spec), batch=4, period=100)
+        m = HeadModel(ltm, KNNHead(16, 2), replay=0.0)
+        for r in [0, 1, 0, 1, 1]:
+            a, got = m.observe_reward(torch.rand(1, 49 * 8), lambda act, r=r: r)
+            self.assertEqual(got, r)
+        self.assertEqual(len(m.head.labels), 3)
+        self.assertEqual(ltm.buffer.written, 3)
+        x = torch.rand(1, 49 * 8)
+        self.assertTrue(torch.equal(m.observe_reward(x, lambda act: 0)[0], m.predict(x).argmax(1)))
