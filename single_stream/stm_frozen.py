@@ -43,6 +43,7 @@ Example:
 import argparse
 import copy
 import json
+import math
 import os
 import time
 
@@ -71,7 +72,10 @@ def rng_neutral(fn):
 
 
 def load_data(args):
-    train, val = datasets.load("mnist", args.data_root, val_holdout=600, split_seed=0)
+    # --eval-split test (Dave 7 Dec 2026, final runs): the full training set and the test set; val: 600 per digit held
+    # out of the training set (selection)
+    holdout = 0 if getattr(args, "eval_split", "val") == "test" else 600
+    train, val = datasets.load("mnist", args.data_root, val_holdout=holdout, split_seed=0)
     pre = load_checkpoint(args.preproc)
     data_seed = getattr(args, "data_seed", None)
     rng = np.random.default_rng(args.seed if data_seed is None else data_seed)  # the few-shot images
@@ -101,9 +105,14 @@ def make_net(args, mode):
                                bias_mode=mode, bias_scale=args.bias_scale)
 
 
+def snapshot_path(args):
+    """--snapshot-path, else <out>/snapshot.pt (runs in separate directories can share one snapshot)."""
+    return getattr(args, "snapshot_path", None) or os.path.join(args.out, "snapshot.pt")
+
+
 def load_snapshot(args, mode):
     net = make_net(args, mode)
-    state = torch.load(os.path.join(args.out, "snapshot.pt"), weights_only=True)
+    state = torch.load(snapshot_path(args), weights_only=True)
     net.load_state_dict(state)
     for p in net.parameters():
         p.requires_grad_(False)
@@ -128,7 +137,7 @@ def cmd_snapshot(args, xt, yt, xv, yv, log):
         with torch.no_grad():
             s = summary(net(xv).argmax(1), yv, args.new_digit)
         log(f"snapshot epoch {epoch}: {json.dumps({k: v for k, v in s.items() if k != 'per_digit'})}")
-    torch.save(net.state_dict(), os.path.join(args.out, "snapshot.pt"))
+    torch.save(net.state_dict(), snapshot_path(args))
     return s
 
 
@@ -338,7 +347,7 @@ def cmd_ltm(args, xt, yt, xv, yv, log):
     uniformly from those presented so far added to each batch (the STM's seen replay); --ltm-optim sgd with
     --ltm-momentum; --ltm-train head: only the classifier head learns."""
     net = make_net(args, "where")
-    net.load_state_dict(torch.load(os.path.join(args.out, "snapshot.pt"), weights_only=True))
+    net.load_state_dict(torch.load(snapshot_path(args), weights_only=True))
     opt = ltm_optimiser(args, net)
     gr = torch.Generator().manual_seed(args.seed + 11)  # replay draws
     order = stream_order(args, yt)
@@ -492,7 +501,8 @@ def cmd_rl(args, xt, yt, xv, yv, log):
         policy_std=args.policy_std, reward_scale=args.reward_scale, actor_value_input=not args.no_value_input, input_conditioning=args.conditioning,
         mask_key=args.mask_key, recruit_rate=args.recruit_rate, recruit_idle_steps=args.recruit_idle,
         stm_critic_sparse_init=args.sparse_init in ("critic", "both"),
-        stm_actor_sparse_init=args.sparse_init in ("actor", "both"), step_input=args.step_input, class_bonus=args.class_bonus, seed=args.seed)
+        stm_actor_sparse_init=args.sparse_init in ("actor", "both"), step_input=args.step_input, class_bonus=args.class_bonus, seed=args.seed,
+        **({"log_p_floor": math.log(args.log_p_floor)} if getattr(args, "log_p_floor", None) else {}))
     basis = None
     if args.bias_grid:
         if args.bias_mode != "where":
@@ -848,6 +858,11 @@ def main():
     p.add_argument("--new-fraction", type=float, default=0.0,
                    help="rl: fraction of training episodes drawn from the new digit's few-shot images")
     p.add_argument("--eval-images", type=int, default=2000)
+    p.add_argument("--eval-split", default="val", choices=["val", "test"],
+                   help="test (final runs): train on the full training set, evaluate on the test set")
+    p.add_argument("--snapshot-path", default=None, help="the LTM snapshot (default: <out>/snapshot.pt)")
+    p.add_argument("--log-p-floor", type=float, default=None,
+                   help="accuracy-log reward: the p(y) floor (default: the model config's)")
     p.add_argument("--steps", type=int, default=4)
     p.add_argument("--history", type=int, default=4)
     p.add_argument("--hidden", type=int, default=1000)

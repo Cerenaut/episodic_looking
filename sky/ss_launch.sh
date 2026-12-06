@@ -7,7 +7,7 @@
 # Usage: UNIT_TIMEOUT=<timeout(1) duration> bash sky/ss_launch.sh <pod name> <runs file>
 #   runs file  one run per line: "<out dir> <run_cifar args>", out dir relative to the repo (runs_ss/...). Refused if
 #              any out dir already exists here (results are never merged or overwritten).
-# Environment: UNIT_TIMEOUT (required: per-run cap on the pod), NPROC (runs at once, default 30), INSTANCE (RunPod
+# Environment: PREP (optional script run once on the pod before the runs), UNIT_TIMEOUT (required: per-run cap on the pod), NPROC (runs at once, default 30), INSTANCE (RunPod
 # instance types to try in order, space-separated, until one has capacity; default "cpu5c-32-64 cpu3c-32-64"), IDLE (autostop
 # minutes, a money backstop with --down; default 240: the reaper pulls and downs a finished pod within ~10 min).
 # Records: runs_ss/pods/<pod>/ (runs.txt, COMMIT, launch.log; the reaper adds reap.log and the pulled pod_logs/).
@@ -34,8 +34,13 @@ mkdir -p "$REC" "$(dirname "$STAGE")"
 mkdir "$STAGE"
 git archive HEAD | tar -x -C "$STAGE"
 touch "$STAGE/.skyignore"   # SkyPilot syncs by .skyignore if present, else .gitignore (which ignores runs_*/)
-mkdir -p "$STAGE/runs_ss/preproc/tinyimagenet_conv_c32_s0"
-cp runs_ss/preproc/tinyimagenet_conv_c32_s0/preproc.pt "$STAGE/runs_ss/preproc/tinyimagenet_conv_c32_s0/"
+# input files the runs name (--preproc, --snapshot-path), at the same relative paths (default: the CIFAR preprocessor)
+for f in runs_ss/preproc/tinyimagenet_conv_c32_s0/preproc.pt $(grep -oE -- '--(preproc|snapshot-path) [^ ]*' "$RUNS" | cut -d' ' -f2 | sort -u); do
+  [ -e "$f" ] || { echo "input missing here: $f"; exit 2; }
+  mkdir -p "$STAGE/$(dirname "$f")"; cp "$f" "$STAGE/$f"
+done
+# optional preparation script run once on the pod before the runs (PREP=<script>; becomes pod_prep.sh)
+[ -n "${PREP:-}" ] && cp "$PREP" "$STAGE/pod_prep.sh"
 cp "$RUNS" "$STAGE/pod_runs.txt"; cp "$RUNS" "$REC/runs.txt"
 echo "$COMMIT" > "$STAGE/COMMIT"; echo "$COMMIT" > "$REC/COMMIT"
 SHA=$(cd ~/dev/claude/cifar-100-python && sha256sum train test meta | sha256sum | cut -c1-64)

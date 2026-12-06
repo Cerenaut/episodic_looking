@@ -9,6 +9,8 @@ resources:
 file_mounts:
   # = run_cifar's default --cifar-root (~/dev/claude/cifar-100-python); sha256-checked in setup
   ~/dev/claude/cifar-100-python: ~/dev/claude/cifar-100-python
+  # = the MNIST runs' default --data-root (run_tasks, stm_frozen)
+  ~/dev/claude/mnist: ~/dev/claude/mnist
 envs:
   NPROC: "30"
   UNIT_TIMEOUT: ""
@@ -22,7 +24,7 @@ setup: |
   command -v uv >/dev/null || { curl -LsSf https://astral.sh/uv/install.sh | sh; }
   export PATH=$HOME/.local/bin:$PATH
   test -x .venv/bin/python || uv venv -q -p 3.12 .venv
-  uv pip install -q --python .venv/bin/python torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+  uv pip install -q --python .venv/bin/python torch==2.13.0 torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cpu
   grep -vE '^(nvidia-|cuda-|triton|torch==|torchvision)' requirements.txt > /tmp/req_cpu.txt   # the repo's pins, CPU
   uv pip install -q --python .venv/bin/python -r /tmp/req_cpu.txt
   .venv/bin/python -c "import torch, numpy; print('torch', torch.__version__, 'numpy', numpy.__version__)"
