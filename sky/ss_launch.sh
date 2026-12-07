@@ -52,6 +52,7 @@ for inst in $INSTANCE; do
   sky launch -y -d -c "$POD" sky/ss_pod.yaml --instance-type "$inst" --workdir "$STAGE" --env NPROC="$NPROC" \
     --env UNIT_TIMEOUT="$UNIT_TIMEOUT" --env CIFAR_SHA256="$SHA" >> "$REC/launch.log" 2>&1
   rc=$?; [ $rc = 0 ] && { say "launched on $inst"; break; }
+  grep -q "balance is too low" "$REC/launch.log" && { say "ALERT: RunPod balance too low to rent a pod"; break; }
   grep -q ResourcesUnavailableError "$REC/launch.log" || break   # retry only for lack of capacity
 done
 say "sky launch exit $rc"
