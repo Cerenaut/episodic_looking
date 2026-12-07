@@ -984,7 +984,7 @@ class TestCueWindow(unittest.TestCase):
         gen = torch.Generator().manual_seed(0)
         cls.observe_cue_td(torch.rand(1, self.X), lambda a: 1, gen)
         self.assertEqual(len(cls.td_stats), 0)                          # nothing to update yet
-        self.assertIsNotNone(cls.td_pending)
+        self.assertEqual(len(cls.td_pending), 1)
         before = [p.detach().clone() for p in cls.stm.model.get_trainable_parameters()]
         captured = {}
         orig = cls.stm.td_update
@@ -1015,6 +1015,29 @@ class TestCueWindow(unittest.TestCase):
         cls.observe_cue_td(torch.rand(1, self.X), lambda a: 0, gen)
         torch.testing.assert_close(got["ret"], torch.full((2, 1), 1.0 + 0.5 * seen["v0"]))
         self.assertEqual(cls.live_episodes, 2)                           # step 1 rewarded: label learning kept
+
+    def test_lambda_return(self):
+        G = CLSModel.lambda_return
+        self.assertAlmostEqual(G([1.0], [0.5], 0.9, 0.3), 1.0 + 0.9 * 0.5)       # one step: plain TD
+        r, v, g, l = [0.0, 0.0, 1.0], [0.2, 0.4, 0.6], 0.9, 0.5
+        g2 = 1.0 + g * 0.6
+        g1 = 0.0 + g * ((1 - l) * 0.4 + l * g2)
+        g0 = 0.0 + g * ((1 - l) * 0.2 + l * g1)
+        self.assertAlmostEqual(G(r, v, g, l), g0)
+        self.assertAlmostEqual(G(r, v, g, 1.0), g ** 2 * 1.0 + g ** 3 * 0.6)      # λ 1: Monte Carlo + final bootstrap
+        self.assertAlmostEqual(G(r, v, g, 0.0), g * 0.2)                          # λ 0: one-step TD
+
+    def test_td_horizon_delays_the_update(self):
+        cls, _ = self._cls(2)
+        cls.enable_td(0.9, label_learning=False, lam=0.8, horizon=3)
+        gen = torch.Generator().manual_seed(0)
+        targets = []
+        orig = cls.stm.td_update
+        cls.stm.td_update = lambda d, ret: (targets.append(ret), orig(d, ret))[1]
+        for r in (0, 0, 1, 0):
+            cls.observe_cue_td(torch.rand(1, self.X), lambda a, r=r: r, gen)
+        self.assertEqual(len(targets), 1)                                # first update after N + 1 steps
+        self.assertEqual(len(cls.td_pending), 3)
 
     def test_window_changes_the_policy_input(self):
         net, stm = make_stm(steps=2, history=2, context_images=1)

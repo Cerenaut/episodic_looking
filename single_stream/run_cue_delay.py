@@ -12,7 +12,8 @@ signal. The agent answers every step, sampling from its output softmax; reward +
 v2 (--td-gamma > 0; Dave 7 Dec 2026): the STM's episodes are chained across stream steps by TD bootstrapping
 (CLSModel.enable_td): every step's answer episode samples its bias and is updated, one step later, toward
 r + gamma * V(next step's first state); --no-td-label drops v1's thinking with the answer as the label on rewarded
-steps. The test of credit assignment is a delay longer than the window (the cue's encoding has left the window by
+steps. Option 1: --td-horizon N keeps N episodes and updates each N steps late toward the truncated λ-return
+(--td-lambda). The test of credit assignment is a delay longer than the window (the cue's encoding has left the window by
 the reward step), and whether the steered cue encoding becomes more accurate than the unbiased LTM.
 Writes steps.npz (per step: cue index, step kind, label, answer, reward) and summary.json (accuracy at the reward
 step overall and per bin of --bin cues; the agent's and the unbiased LTM's accuracy on cue steps; the ceiling = the
@@ -42,6 +43,8 @@ def parse_args(argv=None):
     p.add_argument("--bin", type=int, default=250)
     p.add_argument("--td-gamma", type=float, default=0.0, help="cls: v2 TD chaining with this stream discount (0: v1)")
     p.add_argument("--no-td-label", action="store_true", help="v2: no label learning on rewarded steps")
+    p.add_argument("--td-lambda", type=float, default=0.0, help="v2 option 1: λ of the truncated λ-return")
+    p.add_argument("--td-horizon", type=int, default=1, help="v2 option 1: steps kept (each updated this many steps late)")
     args = p.parse_args(argv)
     if args.model not in ("cls", "buffered"):
         p.error("--model cls or buffered")
@@ -88,7 +91,8 @@ def main(argv=None):
     if args.model == "cls":
         model.enable_window(args.window)
         if args.td_gamma > 0:
-            model.enable_td(args.td_gamma, label_learning=not args.no_td_label)
+            model.enable_td(args.td_gamma, label_learning=not args.no_td_label, lam=args.td_lambda,
+                            horizon=args.td_horizon)
     act_gen = torch.Generator().manual_seed(20_000 + args.seed)
     cue_order = rng.integers(0, len(cue_rows), args.cues)
     st = {k: [] for k in ("cue", "kind", "label", "answer", "reward", "steered")}

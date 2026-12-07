@@ -864,13 +864,29 @@ class CLSModel(StreamModel):
         self.enc_window.appendleft(res["final_encoding"])
         return a, r
 
-    def enable_td(self, gamma, label_learning=True):
+    @staticmethod
+    def lambda_return(rewards, values, gamma, lam):
+        """The truncated λ-return of the oldest of N kept steps (cue-delay, option 1, Dave 7 Dec 2026): rewards r_0..r_{N-1},
+        values V_1..V_N (the critic's value at the first state of each later step, V_N the bootstrap). Backwards:
+        G_{N-1} = r_{N-1} + gamma V_N; G_k = r_k + gamma ((1 - lam) V_{k+1} + lam G_{k+1}). N = 1 is one-step TD."""
+        g = rewards[-1] + gamma * values[-1]
+        for k in range(len(rewards) - 2, -1, -1):
+            g = rewards[k] + gamma * ((1 - lam) * values[k] + lam * g)
+        return g
+
+    def enable_td(self, gamma, label_learning=True, lam=0.0, horizon=1):
         """Cue-delay v2 (Dave 7 Dec 2026; plan.md "Cue-delay task", v2): chain the STM's episodes across stream steps.
         Every step's answer episode samples its bias (on-policy) and is collected; when the next step's episode has run,
         the collected one is updated with return r + gamma * V(next episode's first state) at every thinking step
         (r: the stream reward of its answer; no label needed). label_learning keeps v1's thinking with the answer as the
-        label on rewarded steps."""
-        self.td_gamma, self.td_label, self.td_pending, self.td_stats = gamma, label_learning, None, []
+        label on rewarded steps.
+        Option 1 (Dave 7 Dec 2026): with horizon N > 1 the last N episodes are kept and the oldest is updated, N steps
+        late, toward the truncated λ-return over them (lambda_return), so the real reward reaches the episodes up to N
+        steps back directly, weighted by (gamma lam)^k. horizon 1 (any lam) is the one-step update above."""
+        if horizon < 1:
+            raise ValueError("horizon >= 1")
+        self.td_gamma, self.td_label, self.td_lam, self.td_horizon = gamma, label_learning, lam, horizon
+        self.td_pending, self.td_stats = collections.deque(), []
 
     def observe_cue_td(self, x, reward_fn, gen):
         """One cue-delay step under v2 (see enable_td): the sampled episode (with the window) answers, its reward is
@@ -886,12 +902,12 @@ class CLSModel(StreamModel):
                 res = self.stm.episode(x, window=w, sample=True, collect=True)
             a = sample_action(res["logits"][-1], gen)
             r = reward_fn(int(a[0]))
-            if self.td_pending is not None:
-                deferred, r_prev = self.td_pending
-                T = len(deferred[0])
-                target = torch.full((T, 1), float(r_prev)) + self.td_gamma * res["values"][0].reshape(1, 1)
-                self.td_stats.append(self.stm.td_update(deferred, target))
-            self.td_pending = (res["deferred"], r)
+            self.td_pending.append((res["deferred"], float(r), float(res["values"][0, 0])))
+            if len(self.td_pending) > self.td_horizon:   # the oldest is due: its λ-return over the kept steps
+                kept = list(self.td_pending)
+                g = self.lambda_return([e[1] for e in kept[:-1]], [e[2] for e in kept[1:]], self.td_gamma, self.td_lam)
+                deferred = self.td_pending.popleft()[0]
+                self.td_stats.append(self.stm.td_update(deferred, torch.full((len(deferred[0]), 1), g)))
             if r and self.td_label:
                 self._live(x, a, window=w)
         self.enc_window.appendleft(res["final_encoding"])
