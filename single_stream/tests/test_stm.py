@@ -977,6 +977,45 @@ class TestCueWindow(unittest.TestCase):
         self.assertIsNone(cls.window_vector())
         cls.observe_cue(torch.rand(1, self.X), lambda a: 1, torch.Generator().manual_seed(0))
 
+    def test_td_chain_updates_one_step_late(self):
+        """v2: each step's sampled episode is updated when the next step has run, toward r + gamma * V(next)."""
+        cls, net = self._cls(2)
+        cls.enable_td(0.9, label_learning=False)
+        gen = torch.Generator().manual_seed(0)
+        cls.observe_cue_td(torch.rand(1, self.X), lambda a: 1, gen)
+        self.assertEqual(len(cls.td_stats), 0)                          # nothing to update yet
+        self.assertIsNotNone(cls.td_pending)
+        before = [p.detach().clone() for p in cls.stm.model.get_trainable_parameters()]
+        captured = {}
+        orig = cls.stm.td_update
+        cls.stm.td_update = lambda d, ret: (captured.setdefault("ret", ret), orig(d, ret))[1]
+        cls.observe_cue_td(torch.rand(1, self.X), lambda a: 0, gen)
+        cls.stm.td_update = orig
+        ret = captured["ret"]
+        self.assertEqual(ret.shape, (2, 1))
+        torch.testing.assert_close(ret[0], ret[1])                       # the same target at every thinking step
+        after = list(cls.stm.model.get_trainable_parameters())
+        self.assertTrue(any(not torch.equal(a, b) for a, b in zip(before, after)))  # the STM learnt
+        self.assertEqual(cls.live_episodes, 0)                           # no label learning
+        self.assertEqual(cls.ltm.updates, 0)
+
+    def test_td_return_value(self):
+        cls, _ = self._cls(1)
+        cls.enable_td(0.5)
+        gen = torch.Generator().manual_seed(0)
+        cls.observe_cue_td(torch.rand(1, self.X), lambda a: 1, gen)
+        pending = cls.td_pending
+        seen = {}
+        orig = cls.stm.episode
+        def spy(*a, **k):
+            r = orig(*a, **k); seen["v0"] = float(r["values"][0, 0]); return r
+        cls.stm.episode = spy
+        got = {}
+        cls.stm.td_update = lambda d, ret: got.setdefault("ret", ret)
+        cls.observe_cue_td(torch.rand(1, self.X), lambda a: 0, gen)
+        torch.testing.assert_close(got["ret"], torch.full((2, 1), 1.0 + 0.5 * seen["v0"]))
+        self.assertEqual(cls.live_episodes, 2)                           # step 1 rewarded: label learning kept
+
     def test_window_changes_the_policy_input(self):
         net, stm = make_stm(steps=2, history=2, context_images=1)
         x = torch.rand(1, self.X)

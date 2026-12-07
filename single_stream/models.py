@@ -864,6 +864,39 @@ class CLSModel(StreamModel):
         self.enc_window.appendleft(res["final_encoding"])
         return a, r
 
+    def enable_td(self, gamma, label_learning=True):
+        """Cue-delay v2 (Dave 7 Dec 2026; plan.md "Cue-delay task", v2): chain the STM's episodes across stream steps.
+        Every step's answer episode samples its bias (on-policy) and is collected; when the next step's episode has run,
+        the collected one is updated with return r + gamma * V(next episode's first state) at every thinking step
+        (r: the stream reward of its answer; no label needed). label_learning keeps v1's thinking with the answer as the
+        label on rewarded steps."""
+        self.td_gamma, self.td_label, self.td_pending, self.td_stats = gamma, label_learning, None, []
+
+    def observe_cue_td(self, x, reward_fn, gen):
+        """One cue-delay step under v2 (see enable_td): the sampled episode (with the window) answers, its reward is
+        observed, the previous step's episode is updated with the bootstrapped return, and this one is held for the
+        next step. Returns (answer [1], reward)."""
+        if self.enc_window is None or not hasattr(self, "td_gamma"):
+            raise ValueError("call enable_window and enable_td first")
+        self.exposures += len(x)
+        self._ensure_key_fit()
+        w = self.window_vector()
+        with side_context(self.side):
+            with torch.no_grad():
+                res = self.stm.episode(x, window=w, sample=True, collect=True)
+            a = sample_action(res["logits"][-1], gen)
+            r = reward_fn(int(a[0]))
+            if self.td_pending is not None:
+                deferred, r_prev = self.td_pending
+                T = len(deferred[0])
+                target = torch.full((T, 1), float(r_prev)) + self.td_gamma * res["values"][0].reshape(1, 1)
+                self.td_stats.append(self.stm.td_update(deferred, target))
+            self.td_pending = (res["deferred"], r)
+            if r and self.td_label:
+                self._live(x, a, window=w)
+        self.enc_window.appendleft(res["final_encoding"])
+        return a, r
+
     @property
     def paired(self):
         return bool(self.stm.model.config.context_images)

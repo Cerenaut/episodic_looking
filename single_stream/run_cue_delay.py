@@ -9,6 +9,11 @@ signal. The agent answers every step, sampling from its output softmax; reward +
   --model cls  the RL-STM with a window of the last --window steps' final steered encodings (stm_context_images; 0 =
                no history, a control); learns only from rewarded steps (thinking with the answer as the label).
   --model buffered  LTM alone (frozen): answers from its own softmax, no learning (a control).
+v2 (--td-gamma > 0; Dave 7 Dec 2026): the STM's episodes are chained across stream steps by TD bootstrapping
+(CLSModel.enable_td): every step's answer episode samples its bias and is updated, one step later, toward
+r + gamma * V(next step's first state); --no-td-label drops v1's thinking with the answer as the label on rewarded
+steps. The test of credit assignment is a delay longer than the window (the cue's encoding has left the window by
+the reward step), and whether the steered cue encoding becomes more accurate than the unbiased LTM.
 Writes steps.npz (per step: cue index, step kind, label, answer, reward) and summary.json (accuracy at the reward
 step overall and per bin of --bin cues; the agent's and the unbiased LTM's accuracy on cue steps; the ceiling = the
 LTM's accuracy on the cues).
@@ -35,6 +40,8 @@ def parse_args(argv=None):
     p.add_argument("--window", type=int, default=2, help="cls: steps of stored encodings the STM sees (0: none)")
     p.add_argument("--cues", type=int, default=3000)
     p.add_argument("--bin", type=int, default=250)
+    p.add_argument("--td-gamma", type=float, default=0.0, help="cls: v2 TD chaining with this stream discount (0: v1)")
+    p.add_argument("--no-td-label", action="store_true", help="v2: no label learning on rewarded steps")
     args = p.parse_args(argv)
     if args.model not in ("cls", "buffered"):
         p.error("--model cls or buffered")
@@ -80,9 +87,11 @@ def main(argv=None):
     log(f"pair {pair}  pre-training {pre_len} exposures in {time.perf_counter() - t0:.0f}s; LTM on cues {ltm_cue_ok.mean():.3f}")
     if args.model == "cls":
         model.enable_window(args.window)
+        if args.td_gamma > 0:
+            model.enable_td(args.td_gamma, label_learning=not args.no_td_label)
     act_gen = torch.Generator().manual_seed(20_000 + args.seed)
     cue_order = rng.integers(0, len(cue_rows), args.cues)
-    st = {k: [] for k in ("cue", "kind", "label", "answer", "reward")}
+    st = {k: [] for k in ("cue", "kind", "label", "answer", "reward", "steered")}
     t0, k_noise = time.perf_counter(), 0
     for c, ci in enumerate(cue_order):
         lab = int(y_cue[ci])
@@ -94,12 +103,15 @@ def main(argv=None):
             rewarded_step = step == args.delay
             fn = (lambda a, lab=lab, rs=rewarded_step: int(rs and a == lab))
             if args.model == "cls":
-                a, r = model.observe_cue(x, fn, act_gen)
+                a, r = (model.observe_cue_td if args.td_gamma > 0 else model.observe_cue)(x, fn, act_gen)
+                steered = int(model.enc_window[0][0, -2:].argmax()) if args.window else -1  # final steered logits
             else:
                 with torch.no_grad():
                     a = sample_action(ltm_net(x), act_gen)
                 r = fn(int(a[0]))
-            for k, v in (("cue", c), ("kind", step), ("label", lab), ("answer", int(a[0])), ("reward", r)):
+                steered = -1
+            for k, v in (("cue", c), ("kind", step), ("label", lab), ("answer", int(a[0])), ("reward", r),
+                         ("steered", steered)):
                 st[k].append(v)
         if (c + 1) % args.bin == 0:
             m = (np.array(st["kind"]) == args.delay) & (np.array(st["cue"]) >= c + 1 - args.bin)
@@ -113,9 +125,14 @@ def main(argv=None):
     summary = {"reward_step_acc": float(st["reward"][rs].mean()), "reward_step_acc_bins": bins,
                "cue_step_acc": float((st["answer"][cs] == st["label"][cs]).mean()),
                "ltm_cue_ceiling": float(ltm_cue_ok.mean()), "chance": 0.5,
+               "steered_cue_acc": float((st["steered"][cs] == st["label"][cs]).mean()) if args.window else None,
+               "steered_cue_acc_bins": [float((st["steered"][cs & (st["cue"] // args.bin == b)] ==
+                                               st["label"][cs & (st["cue"] // args.bin == b)]).mean())
+                                        for b in range(args.cues // args.bin)] if args.window else None,
+               "td_updates": len(getattr(model, "td_stats", [])),
                "last_bin": bins[-1] if bins else None, "train_time": time.perf_counter() - t0}
     json.dump(summary, open(os.path.join(args.out, "summary.json"), "w"), indent=1)
-    log("summary " + json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in summary.items() if k != "reward_step_acc_bins"}))
+    log("summary " + json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in summary.items() if not k.endswith("_bins")}))
 
 
 if __name__ == "__main__":

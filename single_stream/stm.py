@@ -139,7 +139,7 @@ class RLSTM:
         return self.ltm.run(x, bias)
 
     def episode(self, x, y=None, learn=False, sample=None, defer=False, zero_for=None, generator=None, prev=None,
-                window=None):
+                window=None, collect=False):
         """
         x: [B, ...] LTM inputs; y: [B] labels (training) or None. learn requires y or zero_for. sample: draw the bias
         from the policy (default: in training, or when eval_bias is "sample"). Returns a dict of per-step diagnostics:
@@ -159,6 +159,10 @@ class RLSTM:
         cue-delay task): each earlier step's final, steered LTM encoding, frozen when made. Appended unchanged to every
         step's observation in place of re-biased context images (prev). result["final_encoding"] is this episode's
         own [features, logits] after the final bias, for the window of later steps.
+
+        collect (no label, no learning; cue-delay v2, Dave 7 Dec 2026): result["deferred"] holds what td_update needs
+        to update on this episode later, once its stream return is known (inputs, value windows, step inputs,
+        actions, their log-probabilities, and each step's actor and critic cliques, step-major).
         """
         if learn and y is None and zero_for is None:
             raise ValueError("learning needs the label (or zero_for, an unrewarded action)")
@@ -234,6 +238,9 @@ class RLSTM:
             returns = self.model.returns(rewards, result["values"])
             result.update({"rewards": rewards, "returns": returns})
         elif y is None:
+            if collect:
+                cat = lambda a: torch.cat(a) if a[0] is not None else None
+                result["deferred"] = (inputs, windows, contexts, samples, log_p_old, cat(active_a), cat(active_c))
             return result
         else:
             scores = [self.model.step_score(lg, y) for lg in logits]
@@ -282,6 +289,35 @@ class RLSTM:
             else:
                 self._step_active(*cells)
         self.last_update = stats
+
+    def td_update(self, deferred, returns):
+        """Cue-delay v2 (Dave 7 Dec 2026): one actor-critic update on a collected episode (episode(collect=True)) with
+        returns [T, B] supplied by the caller (the stream reward and the bootstrapped value of the next stream step).
+        The critic values are recomputed from the stored inputs (the STM may have learnt since the episode ran); the
+        advantage is returns - V; the actor loss as _update (clipped surrogate, actor_updates passes)."""
+        cfg = self.model.config
+        inputs, windows, contexts, samples, log_p_old, act_a, act_c = deferred
+        inp, win, smp = torch.cat(inputs), torch.cat(windows), torch.cat(samples)
+        ctx = torch.cat(contexts) if contexts[0] is not None else None
+        log_p_old = torch.stack(log_p_old).flatten()
+        target = returns.flatten()
+        stats = {}
+        for k in range(cfg.actor_updates):
+            if k == 0:
+                v = self.model.do_critic(inp, ctx, active=act_c)[0]
+                advantage = target - v.detach()
+            log_p = self.model.actor_log_p(inp, win, smp, ctx, active=act_a)
+            loss = self.model.actor_loss(log_p, log_p_old, advantage)
+            if k == 0:
+                critic_loss = self.model.critic_loss(v, target)
+                stats = {"actor_loss": float(loss), "critic_loss": float(critic_loss), "value_0": float(v[0].detach()),
+                         "return_0": float(target[0]), "advantage": float(advantage.mean())}
+                loss = loss + critic_loss
+            self.opt.zero_grad(set_to_none=True)
+            loss.backward()
+            self.opt.step()
+        self.last_update = stats
+        return stats
 
     def group_update(self, deferred, std_floor=1e-3):
         """One update on a group of deferred episodes (see the module docstring). The critic values are recomputed
