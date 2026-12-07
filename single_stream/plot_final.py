@@ -100,13 +100,30 @@ CMP_TUNED = [m for m in CMP if not m[1].startswith("w17_")] + [
     (f"{label} ({TUNED_AS[c1[9:]]})", "w18" + c1[3:], "w18b" + c2[4:], col, ls) for label, c1, c2, col, ls in CMP
     if c1.startswith("w17_")]
 PREFIX = "final"  # output file prefix; "cmp" with --set cmp (axes then scaled to the data)
+OUTP = None  # the output file prefix actually used (--prefix, else PREFIX)
+# mnist_final (Dave 7 Dec 2026): the final runs (runs_ss/mnist_final/heldout: full training set, test set, a snapshot per
+# seed): the cmp_tuned set, plus the RL-STM with the plain accuracy reward (control); the RL-STM uses the composite reward
+FINAL = [("LTM + RL STM, sleep + reset (composite reward)", "rl_best_p1", "rl_best_p2", SERIES[1], "-"),
+         ("LTM + RL STM, plain accuracy reward", "rl_accreward_p1", "rl_accreward_p2", SERIES[1], "--"),
+         ("LTM, each sample (ladder 1)", "ladder1_p1", "ladder1_p2", INK2, ":"),
+         ("LTM, each sample + sleep", "ladder1_sleep_p1", "ladder1_sleep_p2", SERIES[0], "-"),
+         ("ER (live + 15 seen replay)", "er_p1", "er_p2", INK, "-.")] + [
+    (f"{name} head, {'reset' if r == 'reset' else 'kept'} ({TUNED_AS[h + '_' + r]})", f"{h}_{r}_p1", f"{h}_{r}_p2", col,
+     "-" if r == "reset" else "--")
+    for h, name, col in (("knn", "kNN", SERIES[2]), ("fly", "FlyModel", SERIES[3]), ("sdmlp", "SDMLP", SERIES[4]))
+    for r in ("reset", "keep")]
 # cmp: the six metrics' mean (Overall) and their minimum (Dave 16 Nov 2026: Overall - worst, which favours a model robust
 # across the metrics over one making a hard trade-off); both from the seed-mean metrics
 SCORES = ("Overall", "Overall \u2013 worst")
 
 
+LAYOUT = "flat"  # flat: <run>/<cfg>_s<seed>.json; dirs (the MNIST final runs): <run>/<cfg>_s<seed>/summary.json
+
+
 def hists(cfg):
-    return [json.load(open(os.path.join(RUN, f"{cfg}_s{s}.json")))["result"]["history"] for s in SEEDS]
+    path = (lambda s: os.path.join(RUN, f"{cfg}_s{s}.json")) if LAYOUT == "flat" else \
+        (lambda s: os.path.join(RUN, f"{cfg}_s{s}", "summary.json"))
+    return [json.load(open(path(s)))["result"]["history"] for s in SEEDS]
 
 
 def at(h, key, n, count="new_samples", extra=None):
@@ -174,7 +191,7 @@ def fig_search(args):
     for ax in axes.flat:
         ax.set_xlim(0.3, 1.0)
         ax.set_ylim(0, 1.03)
-    fig.suptitle("The search: each point one configuration (mean of 5 seeds); up and right is better",
+    fig.suptitle(f"The search: each point one configuration (mean of {len(SEEDS)} seeds); up and right is better",
                  color=INK, x=0.01, ha="left", fontsize=12)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     save(fig, args, "final_search.png")
@@ -211,10 +228,10 @@ def fig_phase1(args):
     if PREFIX == "final":
         axes[2].set_ylim(0.88, 0.975)
     legend(fig, axes[1], "upper left")
-    fig.suptitle(f"Phase 1: {TITLE} (mean of 5 seeds; sleeps at the 16th nine, dotted)",
+    fig.suptitle(f"Phase 1: {TITLE} (mean of {len(SEEDS)} seeds; sleeps at the 16th nine, dotted)",
                  color=INK, x=0.01, ha="left", fontsize=12)
     fig.tight_layout(rect=(0, 0.16 if PREFIX == "cmp" else 0, 1, 0.92))
-    save(fig, args, f"{PREFIX}_phase1.png")
+    save(fig, args, f"{OUTP}_phase1.png")
 
 
 def fig_phase2(args):
@@ -241,10 +258,10 @@ def fig_phase2(args):
         axes[1].set_ylim(0.5, 1.0)
         axes[2].set_ylim(0.9, 0.975)
     legend(fig, axes[1], "lower left")
-    fig.suptitle("Phase 2: digit 7 at 75%, no nines; the same models (mean of 5 seeds)", color=INK, x=0.01,
+    fig.suptitle(f"Phase 2: digit 7 at 75%, no nines; the same models (mean of {len(SEEDS)} seeds)", color=INK, x=0.01,
                  ha="left", fontsize=12)
     fig.tight_layout(rect=(0, 0.16 if PREFIX == "cmp" else 0, 1, 0.92))
-    save(fig, args, f"{PREFIX}_phase2.png")
+    save(fig, args, f"{OUTP}_phase2.png")
 
 
 SLEEP_AT = 16
@@ -307,16 +324,16 @@ def summary(args):
         if v is None:
             t.set_fontsize(8.5)
             t.set_color(GREY)
-    fig.suptitle(f"The six metrics for {TITLE} (mean of 5 seeds; each axis zoomed to its "
+    fig.suptitle(f"The six metrics for {TITLE} (mean of {len(SEEDS)} seeds; each axis zoomed to its "
                  "own range); open = just before the sleep, filled = just after", color=INK, x=0.01, ha="left",
                  fontsize=11.5)
     fig.tight_layout(rect=(0, 0, 1, 1 - 0.46 / fig.get_figheight()))  # 0.9 at the original height
-    save(fig, args, f"{PREFIX}_summary.png")
+    save(fig, args, f"{OUTP}_summary.png")
     return S
 
 
 def table(args, rows, S):
-    L = ["## The search (phase 1, 75% nines, mean of 5 seeds)", "",
+    L = [f"## The search (phase 1, 75% nines, mean of {len(SEEDS)} seeds)", "",
          "| family | configuration | kind | Memorisation | Generalisation | Protection |", "|---|---|---|---|---|---|"]
     for fam, label, kind, m, g, p in rows:
         L.append(f"| {fam} | {label} | {kind} | {m:.2f} | {g:.2f} | {p:.3f} |")
@@ -329,7 +346,7 @@ def table(args, rows, S):
         else:
             L.append(f"| {label.strip()} | " + " | ".join(f"{a:.3f} -> {b:.3f}" for a, b in zip(*pp))
                      + " | - | - | - |" + (" - |" * len(SCORES) if PREFIX == "cmp" else ""))
-    path = os.path.join(args.out, f"{PREFIX}_tables.md")
+    path = os.path.join(args.out, f"{OUTP}_tables.md")
     open(path, "w").write("\n".join(L) + "\n")
     print(path)
 
@@ -382,14 +399,26 @@ def main():
     ap.add_argument("--run", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--recap", default="", help="task 1 round 4 stage C tables (stage_c_tables.md)")
-    ap.add_argument("--set", default="final", choices=["final", "cmp", "cmp_tuned"])
+    ap.add_argument("--set", default="final", choices=["final", "cmp", "cmp_tuned", "mnist_final"])
+    ap.add_argument("--seeds", default="", help="comma-separated seeds (default 0-4)")
+    ap.add_argument("--prefix", default="", help="output file prefix (default by --set)")
+    ap.add_argument("--title", default="", help="figure title phrase (default by --set)")
     args = ap.parse_args()
+    global SEEDS, LAYOUT
+    if args.seeds:
+        SEEDS = [int(v) for v in args.seeds.split(",")]
     RUN = args.run
     os.makedirs(args.out, exist_ok=True)
     if args.set == "cmp":
         BEST, PREFIX, TITLE = CMP, "cmp", "the comparison models"
     elif args.set == "cmp_tuned":
         BEST, PREFIX, TITLE = CMP_TUNED, "cmp", "the comparison models, heads tuned"
+    elif args.set == "mnist_final":
+        BEST, PREFIX, TITLE, LAYOUT = FINAL, "cmp", "the comparison models (final runs)", "dirs"
+    if args.title:
+        TITLE = args.title
+    global OUTP
+    OUTP = args.prefix or PREFIX
     rows = fig_search(args) if args.set == "final" else []
     fig_phase1(args)
     fig_phase2(args)
