@@ -81,7 +81,16 @@ def load_data(args):
     rng = np.random.default_rng(args.seed if data_seed is None else data_seed)  # the few-shot images
     y = train.y.numpy()
     new = np.flatnonzero(y == args.new_digit)
-    keep = np.concatenate([np.flatnonzero(y != args.new_digit), rng.choice(new, args.new_shots, replace=False)])
+    if holdout == 0 and getattr(args, "match_val_shots", False):
+        # Dave 7 Dec 2026: the same few-shot images as the validation-split runs (drawn there from the split's
+        # training part with the same generator), mapped to their indices in the full training set
+        full, _ = datasets.load("mnist", args.data_root, val_holdout=0, split_seed=0)
+        tr_idx, _ = datasets.stratified_holdout(full.groups, 600, np.random.default_rng(0))
+        local = np.flatnonzero(full.y.numpy()[tr_idx] == args.new_digit)
+        shots = tr_idx[rng.choice(local, args.new_shots, replace=False)]
+    else:
+        shots = rng.choice(new, args.new_shots, replace=False)
+    keep = np.concatenate([np.flatnonzero(y != args.new_digit), shots])
     keep = np.sort(keep)
     return featurize(pre, train.x[keep]), train.y[keep], featurize(pre, val.x), val.y
 
@@ -861,6 +870,8 @@ def main():
     p.add_argument("--eval-split", default="val", choices=["val", "test"],
                    help="test (final runs): train on the full training set, evaluate on the test set")
     p.add_argument("--snapshot-path", default=None, help="the LTM snapshot (default: <out>/snapshot.pt)")
+    p.add_argument("--match-val-shots", action="store_true",
+                   help="with --eval-split test: use the validation-split runs' few-shot images of the new digit")
     p.add_argument("--log-p-floor", type=float, default=None,
                    help="accuracy-log reward: the p(y) floor (default: the model config's)")
     p.add_argument("--steps", type=int, default=4)
