@@ -1,0 +1,122 @@
+"""
+Cue-delay task, v1 (Dave 7 Dec 2026; single_stream_paper plan.md "Cue-delay task"): delayed reward with working memory.
+
+The LTM is pre-trained densely (iid, --pretrain-epochs over the pair's 10 fine classes' training images; the model's
+usual sleeps) and then frozen. The stream: a cue (a validation image of the pair, random fine class, so labels ~50/50),
+then --delay distractors (fresh uniform pixel noise through the frozen preprocessor), then the next cue. No boundary
+signal. The agent answers every step, sampling from its output softmax; reward +1 only when the answer at the step
+--delay after the cue equals the cue's label.
+  --model cls  the RL-STM with a window of the last --window steps' final steered encodings (stm_context_images; 0 =
+               no history, a control); learns only from rewarded steps (thinking with the answer as the label).
+  --model buffered  LTM alone (frozen): answers from its own softmax, no learning (a control).
+Writes steps.npz (per step: cue index, step kind, label, answer, reward) and summary.json (accuracy at the reward
+step overall and per bin of --bin cues; the agent's and the unbiased LTM's accuracy on cue steps; the ceiling = the
+LTM's accuracy on the cues).
+
+    PYTHONPATH=. python -m single_stream.run_cue_delay --pair 10,19 --delay 1 --window 2 --cues 3000 --model cls ... --out <dir>
+"""
+import json, os, sys, time
+import numpy as np
+import torch
+from single_stream import cifar
+from single_stream.datasets import StreamDataset
+from single_stream.models import sample_action
+from single_stream.preprocessor import featurize, load_checkpoint
+from single_stream.run_stream import Tee, build_model, build_parser
+
+
+def parse_args(argv=None):
+    p = build_parser(__doc__)
+    p.add_argument("--pair", required=True)
+    p.add_argument("--cifar-root", default=os.path.expanduser("~/dev/claude/cifar-100-python"))
+    p.add_argument("--val-per-class", type=int, default=100)
+    p.add_argument("--pretrain-epochs", type=int, default=3)
+    p.add_argument("--delay", type=int, default=1)
+    p.add_argument("--window", type=int, default=2, help="cls: steps of stored encodings the STM sees (0: none)")
+    p.add_argument("--cues", type=int, default=3000)
+    p.add_argument("--bin", type=int, default=250)
+    args = p.parse_args(argv)
+    if args.model not in ("cls", "buffered"):
+        p.error("--model cls or buffered")
+    args.stm_context_images = args.window if args.model == "cls" else 0
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if os.path.exists(os.path.join(args.out, "summary.json")):
+        sys.exit(f"{args.out} already has results; refusing to overwrite")
+    os.makedirs(args.out, exist_ok=True)
+    log = Tee(os.path.join(args.out, "log.txt"))
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(args.seed)
+    rng = np.random.default_rng(args.seed)
+    pair = tuple(int(v) for v in args.pair.split(","))
+    data = cifar.load_cifar100(args.cifar_root)
+    x_file, fine, coarse = data["train"]
+    tr, va = cifar.validation_split(fine, args.val_per_class, args.split_seed)
+    classes = cifar.fine_of(coarse, fine, pair[0]) + cifar.fine_of(coarse, fine, pair[1])
+    rows = tr[np.isin(fine[tr], classes)]
+    cue_rows = va[np.isin(fine[va], classes)]
+    pre = load_checkpoint(args.preproc)
+    x_tr, y_tr = featurize(pre, x_file[rows]), cifar.label(coarse[rows], pair)
+    x_cue, y_cue = featurize(pre, x_file[cue_rows]), cifar.label(coarse[cue_rows], pair)
+    gen_noise = torch.Generator().manual_seed(50_000 + args.seed)
+    n_noise = args.cues * args.delay
+    x_noise = featurize(pre, torch.rand(n_noise, x_file.shape[1], generator=gen_noise))
+    pre_len = args.pretrain_epochs * len(rows)
+    args.stm_delay = args.head_delay = pre_len
+    with open(os.path.join(args.out, "args.json"), "w") as f:
+        json.dump(vars(args), f, indent=1)
+    model = build_model(args, StreamDataset(x_tr, y_tr, fine[rows], 2, "train"), (pre.num_tokens, pre.channels))
+    t0 = time.perf_counter()
+    for e in range(args.pretrain_epochs):  # dense iid pre-training (STM offline)
+        for i in rng.permutation(len(rows)):
+            model.observe(x_tr[i:i + 1], y_tr[i:i + 1])
+    ltm_net = model.ltm.net if hasattr(model, "ltm") else model.net
+    with torch.no_grad():
+        ltm_net.eval()
+        ltm_cue_ok = (ltm_net(x_cue).argmax(1) == y_cue).numpy()
+    log(f"pair {pair}  pre-training {pre_len} exposures in {time.perf_counter() - t0:.0f}s; LTM on cues {ltm_cue_ok.mean():.3f}")
+    if args.model == "cls":
+        model.enable_window(args.window)
+    act_gen = torch.Generator().manual_seed(20_000 + args.seed)
+    cue_order = rng.integers(0, len(cue_rows), args.cues)
+    st = {k: [] for k in ("cue", "kind", "label", "answer", "reward")}
+    t0, k_noise = time.perf_counter(), 0
+    for c, ci in enumerate(cue_order):
+        lab = int(y_cue[ci])
+        for step in range(args.delay + 1):
+            if step == 0:
+                x = x_cue[ci:ci + 1]
+            else:
+                x = x_noise[k_noise:k_noise + 1]; k_noise += 1
+            rewarded_step = step == args.delay
+            fn = (lambda a, lab=lab, rs=rewarded_step: int(rs and a == lab))
+            if args.model == "cls":
+                a, r = model.observe_cue(x, fn, act_gen)
+            else:
+                with torch.no_grad():
+                    a = sample_action(ltm_net(x), act_gen)
+                r = fn(int(a[0]))
+            for k, v in (("cue", c), ("kind", step), ("label", lab), ("answer", int(a[0])), ("reward", r)):
+                st[k].append(v)
+        if (c + 1) % args.bin == 0:
+            m = (np.array(st["kind"]) == args.delay) & (np.array(st["cue"]) >= c + 1 - args.bin)
+            log(f"cues {c + 1}: reward-step accuracy {np.mean(np.array(st['reward'])[m]):.3f}  "
+                f"{time.perf_counter() - t0:.0f}s")
+    st = {k: np.array(v) for k, v in st.items()}
+    np.savez(os.path.join(args.out, "steps.npz"), **st)
+    rs = st["kind"] == args.delay
+    cs = st["kind"] == 0
+    bins = [float(st["reward"][rs & (st["cue"] // args.bin == b)].mean()) for b in range(args.cues // args.bin)]
+    summary = {"reward_step_acc": float(st["reward"][rs].mean()), "reward_step_acc_bins": bins,
+               "cue_step_acc": float((st["answer"][cs] == st["label"][cs]).mean()),
+               "ltm_cue_ceiling": float(ltm_cue_ok.mean()), "chance": 0.5,
+               "last_bin": bins[-1] if bins else None, "train_time": time.perf_counter() - t0}
+    json.dump(summary, open(os.path.join(args.out, "summary.json"), "w"), indent=1)
+    log("summary " + json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in summary.items() if k != "reward_step_acc_bins"}))
+
+
+if __name__ == "__main__":
+    main()

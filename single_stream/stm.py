@@ -138,7 +138,8 @@ class RLSTM:
             bias = bias @ self.bias_basis
         return self.ltm.run(x, bias)
 
-    def episode(self, x, y=None, learn=False, sample=None, defer=False, zero_for=None, generator=None, prev=None):
+    def episode(self, x, y=None, learn=False, sample=None, defer=False, zero_for=None, generator=None, prev=None,
+                window=None):
         """
         x: [B, ...] LTM inputs; y: [B] labels (training) or None. learn requires y or zero_for. sample: draw the bias
         from the policy (default: in training, or when eval_bias is "sample"). Returns a dict of per-step diagnostics:
@@ -153,6 +154,11 @@ class RLSTM:
         prev: [B, ...] context images (Dave 4 Dec 2026; with model.config.context_images): each step's bias is applied
         to the context image too, and its LTM output (features, logits) joins the observation; only the current
         image's output is the answer, scored and rewarded. A missing context is taken to be the current image.
+
+        window: [B, context_images * (features + logits)] stored encodings of earlier stream steps (Dave 7 Dec 2026,
+        cue-delay task): each earlier step's final, steered LTM encoding, frozen when made. Appended unchanged to every
+        step's observation in place of re-biased context images (prev). result["final_encoding"] is this episode's
+        own [features, logits] after the final bias, for the window of later steps.
         """
         if learn and y is None and zero_for is None:
             raise ValueError("learning needs the label (or zero_for, an unrewarded action)")
@@ -168,11 +174,16 @@ class RLSTM:
         tok_a = tok_c = None
         if cfg.mask_key_source == "tokens" and cfg.encoder_sparsity > 0:  # the address: the input tokens (stable)
             tok_a, tok_c = self.model.token_cliques(self.token_key(x))
-        paired = bool(cfg.context_images)
+        paired = bool(cfg.context_images) and window is None
         if paired and prev is None:
             prev = x
+
+        def observe(out, bias, ctx_out):
+            o = self.observation(out, bias, ctx_out)
+            return o if window is None else torch.cat([o, window], dim=1)
+
         out = self._ltm(x, None)
-        obs = self.observation(out, bias, self._ltm(prev, None) if paired else None)
+        obs = observe(out, bias, self._ltm(prev, None) if paired else None)
         if learn:
             self.model.update_input_statistics(obs, history.is_empty())
         history.update(obs)
@@ -196,7 +207,7 @@ class RLSTM:
                 a = a.detach()
                 bias = bias + a if self.incremental else a   # bias applied (cumulative if incremental)
                 out = self._ltm(x, bias)
-                obs = self.observation(out, bias, self._ltm(prev, bias) if paired else None)
+                obs = observe(out, bias, self._ltm(prev, bias) if paired else None)
                 if learn:
                     self.model.update_input_statistics(obs, history.is_empty())
                 history.update(obs)
@@ -211,7 +222,8 @@ class RLSTM:
                 biases.append(bias)
                 keys_a.append(ka); active_a.append(aa); keys_c.append(kc); active_c.append(ac)
 
-        result = {"logits": torch.stack(logits), "values": torch.stack(values).detach(), "bias": torch.stack(biases),
+        result = {"final_encoding": torch.cat([out["features"], out["logits"]], dim=1).detach(),
+                  "logits": torch.stack(logits), "values": torch.stack(values).detach(), "bias": torch.stack(biases),
                   "actions": torch.stack(samples), "active_actor": active_a, "active_critic": active_c}
         if zero_for is not None:
             answer = torch.multinomial(torch.softmax(logits[-1], dim=1), 1, generator=generator)[:, 0]

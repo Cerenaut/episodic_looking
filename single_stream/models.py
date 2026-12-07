@@ -729,34 +729,34 @@ class CLSModel(StreamModel):
             self.replay_episodes += 1
 
     @torch.no_grad()
-    def _probe(self, x, y, prev=None):
-        logits = self.stm.episode(x, prev=prev)["logits"][-1]
+    def _probe(self, x, y, prev=None, window=None):
+        logits = self.stm.episode(x, prev=prev, window=window)["logits"][-1]
         return float(F.softmax(logits, dim=1).gather(1, y[:, None]).mean())
 
-    def _quiet_probe(self, x, y, prev=None):
+    def _quiet_probe(self, x, y, prev=None, window=None):
         with torch.random.fork_rng(devices=[]):
-            return self._probe(x, y, prev)
+            return self._probe(x, y, prev, window)
 
-    def _live(self, x, y, prev=None):
+    def _live(self, x, y, prev=None, window=None):
         pred = None
         first = None
-        p_prev = self._probe(x, y, prev) if self.block > 0 else None
+        p_prev = self._probe(x, y, prev, window) if self.block > 0 else None
         flat = 0
         rec = None
         if self.trace is not None:
-            rec = {"p0": p_prev if p_prev is not None else self._quiet_probe(x, y, prev), "blocks": [], "stop": "cap"}
+            rec = {"p0": p_prev if p_prev is not None else self._quiet_probe(x, y, prev, window), "blocks": [], "stop": "cap"}
         for k in range(self.repeats):
             if k > 0:
                 self._replay(self.interleave)
                 if rec is not None and rec["blocks"] and len(rec["blocks"][-1]) == 2:
-                    rec["blocks"][-1].append(self._quiet_probe(x, y, prev))  # after the replay that follows the probe
-            res = self.stm.episode(x, y, learn=self.learn_live, prev=prev)
+                    rec["blocks"][-1].append(self._quiet_probe(x, y, prev, window))  # after the replay that follows the probe
+            res = self.stm.episode(x, y, learn=self.learn_live, prev=prev, window=window)
             self.live_episodes += 1
             if pred is None:
                 first = res["logits"][-1].detach()
                 pred = first.argmax(1)
             if self.block > 0 and (k + 1) % self.block == 0 and k + 1 < self.repeats:
-                p_now = self._probe(x, y, prev)
+                p_now = self._probe(x, y, prev, window)
                 if rec is not None:
                     rec["blocks"].append([k + 1, p_now])
                 flat = flat + 1 if p_now - p_prev < self.gain_eps else 0
@@ -768,7 +768,7 @@ class CLSModel(StreamModel):
         if self.stm_buffer is not None:
             self.stm_buffer.write((x, y), self.ltm.novelty(first, y))
         if rec is not None:
-            rec.update(repeats=k + 1, p_end=self._quiet_probe(x, y, prev))
+            rec.update(repeats=k + 1, p_end=self._quiet_probe(x, y, prev, window))
             self.trace.append(rec)
         return pred
 
@@ -826,6 +826,43 @@ class CLSModel(StreamModel):
             self.fit_key_conditioning()
 
     prev_x = None  # the previous stream image (the paired STM's context)
+    enc_window = None  # cue-delay task: the final encodings of the last K stream steps (most recent first)
+
+    def enable_window(self, k):
+        """Cue-delay task (Dave 7 Dec 2026): keep each step's final, steered encoding for the next k steps."""
+        if self.stm.model.config.context_images != k:
+            raise ValueError("the STM must be built with context_images = k")
+        self.enc_window = collections.deque(maxlen=k)
+
+    def window_vector(self):
+        """The window as one vector (most recent first; empty slots zero), or None with a window of 0 (no history)."""
+        if not self.enc_window.maxlen:
+            return None
+        m = self.stm.model
+        size = m.encoded_size + m.config.num_classes
+        parts = list(self.enc_window) + [torch.zeros(1, size)] * (self.enc_window.maxlen - len(self.enc_window))
+        return torch.cat(parts, dim=1)
+
+    def observe_cue(self, x, reward_fn, gen):
+        """One step of the cue-delay task (the LTM is frozen: no buffer writes, no sleeps, no resets). The answer is
+        drawn (`gen`) from the softmax of the steered LTM output of one STM episode (policy mean) that also observes
+        the window of earlier steps' final encodings; reward_fn(answer) -> 1 or 0. Rewarded: the STM thinks on the
+        step (current image + its window) with the answer as the label (the adaptive loop of _live). This episode's
+        final encoding then enters the window. Returns (answer [1], reward)."""
+        if self.enc_window is None:
+            raise ValueError("call enable_window first")
+        self.exposures += len(x)
+        self._ensure_key_fit()
+        w = self.window_vector()
+        with side_context(self.side):
+            with torch.no_grad():
+                res = self.stm.episode(x, window=w)
+            a = sample_action(res["logits"][-1], gen)
+            r = reward_fn(int(a[0]))
+            if r:
+                self._live(x, a, window=w)
+        self.enc_window.appendleft(res["final_encoding"])
+        return a, r
 
     @property
     def paired(self):

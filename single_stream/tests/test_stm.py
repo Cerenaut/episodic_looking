@@ -940,3 +940,47 @@ class TestNoUnrewardedLearning(unittest.TestCase):
             cls.observe_reward(torch.rand(1, 49 * 8), lambda act, r=r: r, gen)
         self.assertEqual(cls.unrewarded.written, 0)
         self.assertEqual(cls.live_episodes, 2)  # only the rewarded sample's repeats
+
+
+class TestCueWindow(unittest.TestCase):
+    """Cue-delay task (Dave 7 Dec 2026): the STM sees the last K steps' frozen final encodings."""
+
+    X = 49 * 8
+
+    def _cls(self, k):
+        net, stm = make_stm(steps=2, history=2, context_images=k)
+        spec = part_specs(torch.rand(1, self.X), torch.zeros(1, dtype=torch.long))
+        ltm = BufferedReplayLTM(net, lr=0.01, buffer=PriorityBuffer(50, spec), batch=4, period=4)
+        cls = CLSModel(ltm, stm, repeats=2)
+        cls.enable_window(k)
+        return cls, net
+
+    def test_window_holds_the_final_encodings(self):
+        cls, net = self._cls(2)
+        gen = torch.Generator().manual_seed(0)
+        size = net.d_model + 10
+        self.assertEqual(cls.window_vector().shape, (1, 2 * size))
+        self.assertTrue(torch.equal(cls.window_vector(), torch.zeros(1, 2 * size)))
+        x1, x2, x3 = (torch.rand(1, self.X) for _ in range(3))
+        cls.observe_cue(x1, lambda a: 0, gen)
+        e1 = cls.enc_window[0].clone()
+        cls.observe_cue(x2, lambda a: 0, gen)
+        torch.testing.assert_close(cls.window_vector()[:, size:], e1)   # x1's encoding moved back, frozen
+        cls.observe_cue(x3, lambda a: 1, gen)                            # rewarded: thinking runs
+        self.assertEqual(len(cls.enc_window), 2)
+        self.assertEqual(cls.live_episodes, 2)
+        self.assertEqual(cls.ltm.buffer.written, 0)                      # the LTM is frozen: nothing stored
+        self.assertEqual(cls.ltm.updates, 0)
+
+    def test_no_window(self):
+        cls, _ = self._cls(0)
+        self.assertIsNone(cls.window_vector())
+        cls.observe_cue(torch.rand(1, self.X), lambda a: 1, torch.Generator().manual_seed(0))
+
+    def test_window_changes_the_policy_input(self):
+        net, stm = make_stm(steps=2, history=2, context_images=1)
+        x = torch.rand(1, self.X)
+        size = net.d_model + 10
+        torch.manual_seed(0); a = stm.episode(x, window=torch.zeros(1, size))["logits"][-1]
+        torch.manual_seed(0); b = stm.episode(x, window=torch.rand(1, size) * 5)["logits"][-1]
+        self.assertFalse(torch.allclose(a, b))
