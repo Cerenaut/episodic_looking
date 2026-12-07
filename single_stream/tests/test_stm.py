@@ -1039,6 +1039,62 @@ class TestCueWindow(unittest.TestCase):
         self.assertEqual(len(targets), 1)                                # first update after N + 1 steps
         self.assertEqual(len(cls.td_pending), 3)
 
+    def test_rollout_regenerates_the_window(self):
+        """v3: a rollout re-simulates a sequence in a batch; burn-in images are not collected."""
+        net, stm = make_stm(steps=2, history=2, context_images=2)
+        xs = [torch.rand(1, self.X) for _ in range(5)]
+        steps, logits = stm.rollout(xs, 2, rollouts=3, burn_in=2)
+        self.assertEqual(len(steps), 3)                                    # 5 images - 2 burn-in
+        self.assertEqual(logits.shape, (3, 10))
+        self.assertEqual(len(steps[0][0]), 2)                              # thinking steps per image
+        self.assertEqual(steps[0][0][0].shape[0], 3)                       # batch of rollouts
+        self.assertFalse(torch.allclose(steps[-1][3][0][0], steps[-1][3][0][1]))  # sampled independently
+        # the window of image 3 holds image 2's encoding, not zeros
+        size = stm.encoding_size()
+        win = steps[0][0][0][:, -2 * size:]                                # the observation's window part (history end)
+        self.assertGreater(float(win.abs().sum()), 0.0)
+
+    def test_rollout_update_group_advantage(self):
+        net, stm = make_stm(steps=2, history=2, context_images=1)
+        xs = [torch.rand(1, self.X) for _ in range(3)]
+        steps, _ = stm.rollout(xs, 1, rollouts=4)
+        S = 3 * 2
+        before = [p.detach().clone() for p in stm.model.get_trainable_parameters()]
+        st = stm.rollout_update(steps, torch.tensor([0.0, 1.0, 2.0, 0.5]).repeat(S, 1))
+        self.assertGreater(st["advantage_abs"], 0.0)
+        self.assertTrue(any(not torch.equal(a, b) for a, b in
+                            zip(before, stm.model.get_trainable_parameters())))
+        st = stm.rollout_update(steps, torch.zeros(S, 4), keep=torch.tensor([True, False, True, False]))
+        self.assertEqual(st["advantage_abs"], 0.0)                         # equal returns: critic only
+        st = stm.rollout_update(steps, torch.zeros(S, 4), keep=torch.tensor([True, False, False, False]))
+        self.assertEqual(st["advantage_abs"], 0.0)
+
+    def test_episodic_mode_learns_on_reward_only(self):
+        cls, _ = self._cls(2)
+        cls.enable_episodic(length=4, rollouts=3, groups=2, burn_in=1, unrewarded_rate=0.0, seed=0)
+        gen = torch.Generator().manual_seed(0)
+        for r in (0, 1, 0, 0):                                             # the reward at step 2 comes before 4 images are held
+            cls.observe_cue_episodic(torch.rand(1, self.X), lambda a, r=r: r, gen)
+        self.assertEqual(len(cls.ep_buffer), 0)
+        cls.observe_cue_episodic(torch.rand(1, self.X), lambda a: 1, gen)
+        self.assertEqual(len(cls.ep_buffer), 1)
+        self.assertEqual(len(cls.ep_stats), 2)                             # groups: the new one + 1 random
+        self.assertTrue(cls.ep_buffer[0][2])
+        self.assertEqual(len(cls.ep_buffer[0][0]), 4)
+        self.assertEqual(cls.live_episodes, 0)                             # v1's rule is not used
+        self.assertEqual(cls.ltm.updates, 0)
+        self.assertEqual(len(cls.enc_window), 2)
+
+    def test_episodic_unrewarded_storage(self):
+        cls, _ = self._cls(1)
+        cls.enable_episodic(length=2, rollouts=4, groups=1, burn_in=0, unrewarded_rate=1.0, seed=0)
+        gen = torch.Generator().manual_seed(0)
+        for _ in range(4):
+            cls.observe_cue_episodic(torch.rand(1, self.X), lambda a: 0, gen)
+        self.assertEqual(len(cls.ep_buffer), 3)
+        self.assertFalse(any(e[2] for e in cls.ep_buffer))
+        self.assertTrue(all(st["score_mean"] == 0.0 for st in cls.ep_stats))
+
     def test_window_changes_the_policy_input(self):
         net, stm = make_stm(steps=2, history=2, context_images=1)
         x = torch.rand(1, self.X)

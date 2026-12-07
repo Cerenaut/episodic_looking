@@ -21,6 +21,7 @@ inputs instead of updating; `group_update` then takes one step on a group of epi
 image, never mixed with other images' episodes) with advantage (G - group mean) / max(group std, floor) per step,
 in place of the critic baseline. The critic still regresses on the returns.
 """
+import collections
 import math
 
 import torch
@@ -295,29 +296,89 @@ class RLSTM:
         returns [T, B] supplied by the caller (the stream reward and the bootstrapped value of the next stream step).
         The critic values are recomputed from the stored inputs (the STM may have learnt since the episode ran); the
         advantage is returns - V; the actor loss as _update (clipped surrogate, actor_updates passes)."""
-        cfg = self.model.config
         inputs, windows, contexts, samples, log_p_old, act_a, act_c = deferred
-        inp, win, smp = torch.cat(inputs), torch.cat(windows), torch.cat(samples)
-        ctx = torch.cat(contexts) if contexts[0] is not None else None
-        log_p_old = torch.stack(log_p_old).flatten()
-        target = returns.flatten()
+        return self._collected_step(torch.cat(inputs), torch.cat(windows), torch.cat(samples),
+                                    torch.cat(contexts) if contexts[0] is not None else None,
+                                    torch.stack(log_p_old).flatten(), returns.flatten(), act_a, act_c)
+
+    def _collected_step(self, inp, win, smp, ctx, log_p_old, target, act_a, act_c, advantage=None):
+        """One actor-critic update on collected steps (rows step-major): the critic is recomputed from the stored
+        inputs and regresses on `target`; the actor's advantage is `advantage` if given, else target - V."""
+        cfg = self.model.config
         stats = {}
         for k in range(cfg.actor_updates):
             if k == 0:
                 v = self.model.do_critic(inp, ctx, active=act_c)[0]
-                advantage = target - v.detach()
+                adv = target - v.detach() if advantage is None else advantage
             log_p = self.model.actor_log_p(inp, win, smp, ctx, active=act_a)
-            loss = self.model.actor_loss(log_p, log_p_old, advantage)
+            loss = self.model.actor_loss(log_p, log_p_old, adv)
             if k == 0:
                 critic_loss = self.model.critic_loss(v, target)
-                stats = {"actor_loss": float(loss), "critic_loss": float(critic_loss), "value_0": float(v[0].detach()),
-                         "return_0": float(target[0]), "advantage": float(advantage.mean())}
+                stats = {"actor_loss": float(loss.detach()), "critic_loss": float(critic_loss.detach()),
+                         "value_0": float(v[0].detach()), "return_0": float(target[0]),
+                         "advantage_abs": float(adv.abs().mean())}
                 loss = loss + critic_loss
             self.opt.zero_grad(set_to_none=True)
             loss.backward()
             self.opt.step()
         self.last_update = stats
         return stats
+
+    @staticmethod
+    def window_of(encodings, k, size, batch=1):
+        """The window vector of stored encodings (most recent first; empty slots zero) [batch, k * size], or None
+        with k = 0 (no history)."""
+        if not k:
+            return None
+        encodings = list(encodings)
+        return torch.cat(encodings + [torch.zeros(batch, size)] * (k - len(encodings)), dim=1)
+
+    def encoding_size(self):
+        return self.model.encoded_size + self.model.config.num_classes
+
+    @torch.no_grad()
+    def rollout(self, xs, k, rollouts, burn_in=0):
+        """Episodic mode (cue-delay v3, Dave 8 Dec 2026): `rollouts` independent re-simulations, in one batch, of a
+        stored image sequence xs (list of [1, ...]) under the current policy. Each image is one ordinary episode
+        (self.steps thinking steps) with the window of the last k final encodings of THIS rollout (regenerated, not the
+        stored live ones); its final encoding then enters the window, so the images form one unrolled MDP. The first
+        burn_in images act with the policy mean and are not collected (the window starts empty, unlike the live
+        stream); the rest sample their biases and are collected. Returns (steps, final logits [rollouts, C]): steps is
+        one episode(collect=True) record per collected image, each [rollouts, ...] per thinking step."""
+        encs = collections.deque(maxlen=k)
+        steps, res = [], None
+        for i, x in enumerate(xs):
+            xb = x.expand(rollouts, *x.shape[1:])
+            w = self.window_of(encs, k, self.encoding_size(), rollouts)
+            learn = i >= burn_in
+            res = self.episode(xb, window=w, sample=learn, collect=learn)
+            if learn:
+                steps.append(res["deferred"])
+            encs.appendleft(res["final_encoding"])
+        return steps, res["logits"][-1]
+
+    def rollout_update(self, steps, returns, keep=None, std_floor=1e-3):
+        """One update on a group of rollouts of one sequence (rollout()): returns [S, G] per collected thinking step
+        (S = images x steps, in order) and rollout; keep: optional [G] bool, the rollouts whose outcome is known.
+        The actor's advantage is group-normalised per step ((G - group mean) / max(std, floor)); with fewer than 2
+        kept rollouts it is 0 (the critic still learns). The critic regresses on the returns."""
+        G = returns.shape[1]
+        flat = lambda i: [t for st in steps for t in st[i]]          # per thinking step, each [G, ...]
+        inp, win, smp = torch.cat(flat(0)), torch.cat(flat(1)), torch.cat(flat(3))
+        ctx = torch.cat(flat(2)) if steps[0][2][0] is not None else None
+        log_p_old = torch.stack(flat(4)).flatten()
+        act_a = torch.cat([st[5] for st in steps]) if steps[0][5] is not None else None
+        act_c = torch.cat([st[6] for st in steps]) if steps[0][6] is not None else None
+        keep = torch.ones(G, dtype=torch.bool) if keep is None else keep
+        r = returns[:, keep]
+        if r.shape[1] >= 2:
+            adv = (r - r.mean(1, keepdim=True)) / r.std(1, keepdim=True).clamp(min=std_floor)
+        else:
+            adv = torch.zeros_like(r)
+        rows = keep.repeat(returns.shape[0])                          # step-major rows of the kept rollouts
+        sel = lambda t: None if t is None else t[rows]
+        return self._collected_step(inp[rows], win[rows], smp[rows], sel(ctx), log_p_old[rows], r.flatten(),
+                                    sel(act_a), sel(act_c), advantage=adv.flatten())
 
     def group_update(self, deferred, std_floor=1e-3):
         """One update on a group of deferred episodes (see the module docstring). The critic values are recomputed

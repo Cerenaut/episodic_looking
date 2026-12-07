@@ -6,6 +6,7 @@ Models never receive group, cluster or task-switch information.
 import collections
 import contextlib
 
+import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -836,12 +837,7 @@ class CLSModel(StreamModel):
 
     def window_vector(self):
         """The window as one vector (most recent first; empty slots zero), or None with a window of 0 (no history)."""
-        if not self.enc_window.maxlen:
-            return None
-        m = self.stm.model
-        size = m.encoded_size + m.config.num_classes
-        parts = list(self.enc_window) + [torch.zeros(1, size)] * (self.enc_window.maxlen - len(self.enc_window))
-        return torch.cat(parts, dim=1)
+        return self.stm.window_of(self.enc_window, self.enc_window.maxlen, self.stm.encoding_size())
 
     def observe_cue(self, x, reward_fn, gen):
         """One step of the cue-delay task (the LTM is frozen: no buffer writes, no sleeps, no resets). The answer is
@@ -912,6 +908,74 @@ class CLSModel(StreamModel):
                 self._live(x, a, window=w)
         self.enc_window.appendleft(res["final_encoding"])
         return a, r
+
+    def enable_episodic(self, length=8, rollouts=16, groups=2, burn_in=2, unrewarded_rate=0.125, capacity=200,
+                        seed=0):
+        """Episodic mode (cue-delay v3, Dave 8 Dec 2026; plan.md "Cue-delay task", v3): the STM learns from rollouts
+        of short stored image sequences ending in a reward, not from repeated thinking on one image.
+          live:    each step one ordinary episode (policy mean) with the window, as v1; the answer is sampled from its
+                   output; no learning on the live path.
+          storing: the last `length` images; on a reward they are stored with the answer (= the label revealed); on an
+                   unrewarded step, with probability unrewarded_rate, with the unrewarded answer. Episodic buffer of
+                   `capacity` sequences (oldest dropped).
+          learning, after each stored sequence: `groups` sequences (the new one, then random stored ones), each
+                   replayed `rollouts` times (RLSTM.rollout: the window regenerated, the first burn_in images unlearnt,
+                   biases sampled). The final step's output is scored: rewarded sequence -> the graded score against
+                   the label (step_score) for every rollout; unrewarded -> 0 for rollouts whose sampled answer is the
+                   unrewarded one, the others unknown (dropped). The return (that score at the last thinking step,
+                   discounted by stm_discount per step back) trains the whole rollout; group-normalised advantage
+                   (RLSTM.rollout_update).
+        v1 and v2's learning rules are not used. The window size is the one given to enable_window."""
+        if self.enc_window is None:
+            raise ValueError("call enable_window first")
+        if burn_in >= length:
+            raise ValueError("burn_in < length")
+        self.ep = dict(length=length, rollouts=rollouts, groups=groups, burn_in=burn_in, rate=unrewarded_rate)
+        self.ep_recent = collections.deque(maxlen=length)
+        self.ep_buffer = collections.deque(maxlen=capacity)
+        self.ep_rng = np.random.default_rng(seed)
+        self.ep_stats = []
+
+    def observe_cue_episodic(self, x, reward_fn, gen):
+        """One cue-delay step in episodic mode (see enable_episodic). Returns (answer [1], reward)."""
+        if not hasattr(self, "ep"):
+            raise ValueError("call enable_episodic first")
+        self.exposures += len(x)
+        self._ensure_key_fit()
+        w = self.window_vector()
+        with side_context(self.side):
+            with torch.no_grad():
+                res = self.stm.episode(x, window=w)
+            a = sample_action(res["logits"][-1], gen)
+            r = reward_fn(int(a[0]))
+            self.enc_window.appendleft(res["final_encoding"])
+            self.ep_recent.append(x)
+            if len(self.ep_recent) == self.ep["length"] and (r or self.ep_rng.random() < self.ep["rate"]):
+                self.ep_buffer.append((list(self.ep_recent), int(a[0]), bool(r)))
+                picks = [len(self.ep_buffer) - 1] + list(self.ep_rng.integers(0, len(self.ep_buffer),
+                                                                              self.ep["groups"] - 1))
+                for i in picks:
+                    self._learn_sequence(*self.ep_buffer[i])
+        return a, r
+
+    def _learn_sequence(self, xs, answer, rewarded):
+        """One group of rollouts of a stored sequence and its update (see enable_episodic)."""
+        G = self.ep["rollouts"]
+        steps, logits = self.stm.rollout(xs, self.enc_window.maxlen, G, self.ep["burn_in"])
+        m = self.stm.model
+        if rewarded:
+            final = m.step_score(logits, torch.full((G,), answer))
+            keep = None
+        else:
+            keep = torch.multinomial(torch.softmax(logits, 1), 1)[:, 0] == answer
+            final = torch.zeros(G)
+        S = sum(len(st[0]) for st in steps)
+        disc = m.config.discount_factor ** torch.arange(S - 1, -1, -1, dtype=torch.float32)
+        returns = disc[:, None] * final[None, :]
+        if keep is not None and not keep.any():
+            return
+        self.ep_stats.append({"rewarded": rewarded, "kept": int(G if keep is None else keep.sum()),
+                              "score_mean": float(final.mean()), **self.stm.rollout_update(steps, returns, keep)})
 
     @property
     def paired(self):

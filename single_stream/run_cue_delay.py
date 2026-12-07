@@ -15,6 +15,10 @@ r + gamma * V(next step's first state); --no-td-label drops v1's thinking with t
 steps. Option 1: --td-horizon N keeps N episodes and updates each N steps late toward the truncated λ-return
 (--td-lambda). The test of credit assignment is a delay longer than the window (the cue's encoding has left the window by
 the reward step), and whether the steered cue encoding becomes more accurate than the unbiased LTM.
+v3 (--episodic; Dave 8 Dec 2026): the STM learns from rollouts of short stored image sequences ending in a reward
+(CLSModel.enable_episodic; v1 and v2 learning off): --episode-len images stored, --rollouts re-simulations of each,
+--rollout-groups sequences per stored reward, --burn-in unlearnt images, --unrewarded-rate. The images' thinking
+steps are --stm-steps (k), the same live and in the rollouts.
 Writes steps.npz (per step: cue index, step kind, label, answer, reward) and summary.json (accuracy at the reward
 step overall and per bin of --bin cues; the agent's and the unbiased LTM's accuracy on cue steps; the ceiling = the
 LTM's accuracy on the cues).
@@ -43,6 +47,13 @@ def parse_args(argv=None):
     p.add_argument("--bin", type=int, default=250)
     p.add_argument("--td-gamma", type=float, default=0.0, help="cls: v2 TD chaining with this stream discount (0: v1)")
     p.add_argument("--no-td-label", action="store_true", help="v2: no label learning on rewarded steps")
+    p.add_argument("--episodic", action="store_true", help="cls: v3 episodic rollouts (see the docstring)")
+    p.add_argument("--episode-len", type=int, default=8)
+    p.add_argument("--rollouts", type=int, default=16)
+    p.add_argument("--rollout-groups", type=int, default=2)
+    p.add_argument("--burn-in", type=int, default=2)
+    p.add_argument("--unrewarded-rate", type=float, default=0.125)
+    p.add_argument("--episode-capacity", type=int, default=200)
     p.add_argument("--td-lambda", type=float, default=0.0, help="v2 option 1: λ of the truncated λ-return")
     p.add_argument("--td-horizon", type=int, default=1, help="v2 option 1: steps kept (each updated this many steps late)")
     args = p.parse_args(argv)
@@ -90,6 +101,11 @@ def main(argv=None):
     log(f"pair {pair}  pre-training {pre_len} exposures in {time.perf_counter() - t0:.0f}s; LTM on cues {ltm_cue_ok.mean():.3f}")
     if args.model == "cls":
         model.enable_window(args.window)
+        if args.episodic and args.td_gamma > 0:
+            sys.exit("--episodic or --td-gamma, not both")
+        if args.episodic:
+            model.enable_episodic(args.episode_len, args.rollouts, args.rollout_groups, args.burn_in,
+                                  args.unrewarded_rate, args.episode_capacity, seed=args.seed)
         if args.td_gamma > 0:
             model.enable_td(args.td_gamma, label_learning=not args.no_td_label, lam=args.td_lambda,
                             horizon=args.td_horizon)
@@ -107,7 +123,9 @@ def main(argv=None):
             rewarded_step = step == args.delay
             fn = (lambda a, lab=lab, rs=rewarded_step: int(rs and a == lab))
             if args.model == "cls":
-                a, r = (model.observe_cue_td if args.td_gamma > 0 else model.observe_cue)(x, fn, act_gen)
+                step_fn = (model.observe_cue_episodic if args.episodic else
+                           model.observe_cue_td if args.td_gamma > 0 else model.observe_cue)
+                a, r = step_fn(x, fn, act_gen)
                 steered = int(model.enc_window[0][0, -2:].argmax()) if args.window else -1  # final steered logits
             else:
                 with torch.no_grad():
@@ -134,6 +152,7 @@ def main(argv=None):
                                                st["label"][cs & (st["cue"] // args.bin == b)]).mean())
                                         for b in range(args.cues // args.bin)] if args.window else None,
                "td_updates": len(getattr(model, "td_stats", [])),
+               "rollout_updates": len(getattr(model, "ep_stats", [])),
                "last_bin": bins[-1] if bins else None, "train_time": time.perf_counter() - t0}
     json.dump(summary, open(os.path.join(args.out, "summary.json"), "w"), indent=1)
     log("summary " + json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in summary.items() if not k.endswith("_bins")}))
