@@ -17,7 +17,9 @@ steps. Option 1: --td-horizon N keeps N episodes and updates each N steps late t
 the reward step), and whether the steered cue encoding becomes more accurate than the unbiased LTM.
 v3 (--episodic; Dave 8 Dec 2026): the STM learns from rollouts of short stored image sequences ending in a reward
 (CLSModel.enable_episodic; v1 and v2 learning off): --episode-len images stored, --rollouts re-simulations of each,
---rollout-groups sequences per stored reward, --burn-in unlearnt images, --unrewarded-rate. The images' thinking
+--rollout-groups sequences per stored reward, --burn-in unlearnt images, --unrewarded-rate. v3b: the new rewarded
+sequence repeated until p(label) >= --episode-stop-p (at most --episode-max-groups groups); passes per group:
+--stm-actor-updates. The images' thinking
 steps are --stm-steps (k), the same live and in the rollouts.
 Writes steps.npz (per step: cue index, step kind, label, answer, reward) and summary.json (accuracy at the reward
 step overall and per bin of --bin cues; the agent's and the unbiased LTM's accuracy on cue steps; the ceiling = the
@@ -54,6 +56,8 @@ def parse_args(argv=None):
     p.add_argument("--burn-in", type=int, default=2)
     p.add_argument("--unrewarded-rate", type=float, default=0.125)
     p.add_argument("--episode-capacity", type=int, default=200)
+    p.add_argument("--episode-stop-p", type=float, default=None, help="v3b: repeat a new rewarded sequence until p >= this")
+    p.add_argument("--episode-max-groups", type=int, default=1, help="v3b: cap on its groups (1: v3)")
     p.add_argument("--td-lambda", type=float, default=0.0, help="v2 option 1: λ of the truncated λ-return")
     p.add_argument("--td-horizon", type=int, default=1, help="v2 option 1: steps kept (each updated this many steps late)")
     args = p.parse_args(argv)
@@ -105,7 +109,8 @@ def main(argv=None):
             sys.exit("--episodic or --td-gamma, not both")
         if args.episodic:
             model.enable_episodic(args.episode_len, args.rollouts, args.rollout_groups, args.burn_in,
-                                  args.unrewarded_rate, args.episode_capacity, seed=args.seed)
+                                  args.unrewarded_rate, args.episode_capacity, seed=args.seed,
+                                  stop_p=args.episode_stop_p, max_groups=args.episode_max_groups)
         if args.td_gamma > 0:
             model.enable_td(args.td_gamma, label_learning=not args.no_td_label, lam=args.td_lambda,
                             horizon=args.td_horizon)

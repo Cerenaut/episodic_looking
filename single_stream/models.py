@@ -910,7 +910,7 @@ class CLSModel(StreamModel):
         return a, r
 
     def enable_episodic(self, length=8, rollouts=16, groups=2, burn_in=2, unrewarded_rate=0.125, capacity=200,
-                        seed=0):
+                        seed=0, stop_p=None, max_groups=1):
         """Episodic mode (cue-delay v3, Dave 8 Dec 2026; plan.md "Cue-delay task", v3): the STM learns from rollouts
         of short stored image sequences ending in a reward, not from repeated thinking on one image.
           live:    each step one ordinary episode (policy mean) with the window, as v1; the answer is sampled from its
@@ -925,12 +925,18 @@ class CLSModel(StreamModel):
                    unrewarded one, the others unknown (dropped). The return (that score at the last thinking step,
                    discounted by stm_discount per step back) trains the whole rollout; group-normalised advantage
                    (RLSTM.rollout_update).
+        v3b (Dave 8 Dec 2026): a new rewarded sequence is replayed in groups until the mean p(label) of its rollouts'
+        final outputs reaches stop_p, at most max_groups groups (v1's adaptive repeats, on sequences); the default
+        (max_groups 1) is v3's single group.
         v1 and v2's learning rules are not used. The window size is the one given to enable_window."""
         if self.enc_window is None:
             raise ValueError("call enable_window first")
         if burn_in >= length:
             raise ValueError("burn_in < length")
-        self.ep = dict(length=length, rollouts=rollouts, groups=groups, burn_in=burn_in, rate=unrewarded_rate)
+        if max_groups < 1:
+            raise ValueError("max_groups >= 1")
+        self.ep = dict(length=length, rollouts=rollouts, groups=groups, burn_in=burn_in, rate=unrewarded_rate,
+                       stop_p=stop_p, max_groups=max_groups)
         self.ep_recent = collections.deque(maxlen=length)
         self.ep_buffer = collections.deque(maxlen=capacity)
         self.ep_rng = np.random.default_rng(seed)
@@ -952,19 +958,25 @@ class CLSModel(StreamModel):
             self.ep_recent.append(x)
             if len(self.ep_recent) == self.ep["length"] and (r or self.ep_rng.random() < self.ep["rate"]):
                 self.ep_buffer.append((list(self.ep_recent), int(a[0]), bool(r)))
-                picks = [len(self.ep_buffer) - 1] + list(self.ep_rng.integers(0, len(self.ep_buffer),
-                                                                              self.ep["groups"] - 1))
-                for i in picks:
+                new = self.ep_buffer[-1]
+                for g in range(self.ep["max_groups"] if new[2] else 1):   # adaptive repeats (v3b) on a rewarded one
+                    p = self._learn_sequence(*new)
+                    if self.ep["stop_p"] is not None and p is not None and p >= self.ep["stop_p"]:
+                        break
+                for i in self.ep_rng.integers(0, len(self.ep_buffer), self.ep["groups"] - 1):
                     self._learn_sequence(*self.ep_buffer[i])
         return a, r
 
     def _learn_sequence(self, xs, answer, rewarded):
-        """One group of rollouts of a stored sequence and its update (see enable_episodic)."""
+        """One group of rollouts of a stored sequence and its update (see enable_episodic). Returns the rollouts' mean
+        p(label) of the final output for a rewarded sequence (before the update), else None."""
         G = self.ep["rollouts"]
         steps, logits = self.stm.rollout(xs, self.enc_window.maxlen, G, self.ep["burn_in"])
         m = self.stm.model
+        p_label = None
         if rewarded:
             final = m.step_score(logits, torch.full((G,), answer))
+            p_label = float(torch.softmax(logits, 1)[:, answer].mean())
             keep = None
         else:
             keep = torch.multinomial(torch.softmax(logits, 1), 1)[:, 0] == answer
@@ -973,9 +985,10 @@ class CLSModel(StreamModel):
         disc = m.config.discount_factor ** torch.arange(S - 1, -1, -1, dtype=torch.float32)
         returns = disc[:, None] * final[None, :]
         if keep is not None and not keep.any():
-            return
-        self.ep_stats.append({"rewarded": rewarded, "kept": int(G if keep is None else keep.sum()),
+            return None
+        self.ep_stats.append({"rewarded": rewarded, "kept": int(G if keep is None else keep.sum()), "p_label": p_label,
                               "score_mean": float(final.mean()), **self.stm.rollout_update(steps, returns, keep)})
+        return p_label
 
     @property
     def paired(self):

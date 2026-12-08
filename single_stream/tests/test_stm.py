@@ -1085,6 +1085,19 @@ class TestCueWindow(unittest.TestCase):
         self.assertEqual(cls.ltm.updates, 0)
         self.assertEqual(len(cls.enc_window), 2)
 
+    def test_episodic_adaptive_repeats(self):
+        cls, _ = self._cls(1)
+        cls.enable_episodic(length=2, rollouts=3, groups=1, burn_in=0, unrewarded_rate=0.0, seed=0, stop_p=1.01,
+                            max_groups=5)
+        gen = torch.Generator().manual_seed(0)
+        cls.observe_cue_episodic(torch.rand(1, self.X), lambda a: 0, gen)
+        cls.observe_cue_episodic(torch.rand(1, self.X), lambda a: 1, gen)
+        self.assertEqual(len(cls.ep_stats), 5)                             # stop_p unreachable: the cap
+        cls.ep["stop_p"] = 0.0
+        cls.observe_cue_episodic(torch.rand(1, self.X), lambda a: 1, gen)
+        self.assertEqual(len(cls.ep_stats), 6)                             # reached at once: one group
+        self.assertIsNotNone(cls.ep_stats[-1]["p_label"])
+
     def test_episodic_unrewarded_storage(self):
         cls, _ = self._cls(1)
         cls.enable_episodic(length=2, rollouts=4, groups=1, burn_in=0, unrewarded_rate=1.0, seed=0)
