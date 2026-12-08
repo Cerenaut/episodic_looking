@@ -60,8 +60,20 @@ TUNED_AS = {"knn_reset": "defaults", "knn_keep": "replay 0", "fly_reset": "lr 2"
 CMP4_TUNED = [m for m in CMP4 if not m[5] or m[0] != CMP] + [
     ("comparisons/cmp4_tuned", p, f"{label} ({TUNED_AS[p]})", col, ls, True) for d, p, label, col, ls, _ in CMP4
     if p in TUNED_AS]
-SETS = {"four1": FOUR1, "cmp": CMP4, "cmp_tuned": CMP4_TUNED, "tune": TUNED}
-SET_SEEDS = {"tune": (0, 1, 2)}
+# final (Dave 7 Dec 2026): the cmp_tuned set at the final protocol (runs_ss/mnist_final/four: full training set, test
+# set, 3 seeds, plasticity fix on the LTM; build_lists.py); --root runs_ss/mnist_final
+FINAL = [("four", p, label, col, ls, sl) for _, p, label, col, ls, sl in
+         [(None, "ladder1", "LTM, each sample (ladder 1)", INK2, ":", False),
+          (None, "ladder2", "LTM + replay, no sleep (ladder 2)", GREY, "--", False),
+          (None, "er", "ER (ladder 2 + live sample)", INK, "-.", False),
+          (None, "ltm", "LTM + replay + sleep (LTM alone)", SERIES[0], "-", True),
+          (None, "rl_il0", "LTM + RL STM (no interleave)", SERIES[1], "-", True)]] + [
+    ("four", f"{h}_{r}", f"{name} head, {'reset' if r == 'reset' else 'kept'} ({TUNED_AS[h + '_' + r]})", col,
+     "-" if r == "reset" else "--", True)
+    for h, name, col in (("knn", "kNN", SERIES[2]), ("fly", "FlyModel", SERIES[3]), ("sdmlp", "SDMLP", SERIES[4]))
+    for r in ("reset", "keep")]
+SETS = {"four1": FOUR1, "cmp": CMP4, "cmp_tuned": CMP4_TUNED, "tune": TUNED, "final": FINAL}
+SET_SEEDS = {"tune": (0, 1, 2), "final": (0, 1, 2)}
 WINDOWS = {"tune": {"last_task": 1, "max_t_task": 2048}}
 SEEDS = (0, 1)
 WINDOW = {}
@@ -69,6 +81,10 @@ WINDOW = {}
 TITLES = {"cmp_tuned": ("Four tasks, heads tuned (tasks 2-4 cut to 5,120 exposures; mean of seeds): the core metrics at a "
                         "class's\nn-th exposure, n = 1-64, their mean (Overall) and minimum (Overall \u2013 worst). Each "
                         "axis zoomed to its own range.", ""),
+          "final": ("Four tasks, final runs (full training set, test set; tasks 2-4 cut to 5,120 exposures; mean of 3 seeds): "
+                    "the core metrics at a class's\nn-th exposure, n = 1-64, their mean (Overall) and minimum (Overall "
+                    "\u2013 worst). Each axis zoomed to its own range.",
+                    "Four tasks, final runs: the core metrics at a class's n-th exposure, tasks 2-4 pooled (mean of 3 seeds)."),
           "tune": ("Head tuning, stage 2 winners: task 2's first 2,048 exposures (heads: seeds 0-2; LTM alone and RL STM: "
                    "four1, seeds 0-1). Core metrics at a class's n-th exposure, n = 1-64, Overall and Overall \u2013 worst.",
                    "Head tuning, stage 2 winners: the core metrics at a class's n-th exposure in task 2 (first 2,048 "
