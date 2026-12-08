@@ -19,7 +19,8 @@ v3 (--episodic; Dave 8 Dec 2026): the STM learns from rollouts of short stored i
 (CLSModel.enable_episodic; v1 and v2 learning off): --episode-len images stored, --rollouts re-simulations of each,
 --rollout-groups sequences per stored reward, --burn-in unlearnt images, --unrewarded-rate. v3b: the new rewarded
 sequence repeated until p(label) >= --episode-stop-p (at most --episode-max-groups groups); passes per group:
---stm-actor-updates. The images' thinking
+--stm-actor-updates. v3c: --answer-epsilon (exploration floor on the live answer; summary also gives the
+policy's own answer's accuracy, reward_step_policy_acc) and --episode-max-groups-surprise. The images' thinking
 steps are --stm-steps (k), the same live and in the rollouts.
 Writes steps.npz (per step: cue index, step kind, label, answer, reward) and summary.json (accuracy at the reward
 step overall and per bin of --bin cues; the agent's and the unbiased LTM's accuracy on cue steps; the ceiling = the
@@ -58,6 +59,8 @@ def parse_args(argv=None):
     p.add_argument("--episode-capacity", type=int, default=200)
     p.add_argument("--episode-stop-p", type=float, default=None, help="v3b: repeat a new rewarded sequence until p >= this")
     p.add_argument("--episode-max-groups", type=int, default=1, help="v3b: cap on its groups (1: v3)")
+    p.add_argument("--episode-max-groups-surprise", type=int, default=None, help="v3c: cap when its first p(label) < .5")
+    p.add_argument("--answer-epsilon", type=float, default=0.0, help="v3c: live answer uniformly random with this probability")
     p.add_argument("--td-lambda", type=float, default=0.0, help="v2 option 1: λ of the truncated λ-return")
     p.add_argument("--td-horizon", type=int, default=1, help="v2 option 1: steps kept (each updated this many steps late)")
     args = p.parse_args(argv)
@@ -110,13 +113,15 @@ def main(argv=None):
         if args.episodic:
             model.enable_episodic(args.episode_len, args.rollouts, args.rollout_groups, args.burn_in,
                                   args.unrewarded_rate, args.episode_capacity, seed=args.seed,
-                                  stop_p=args.episode_stop_p, max_groups=args.episode_max_groups)
+                                  stop_p=args.episode_stop_p, max_groups=args.episode_max_groups,
+                                  max_groups_surprise=args.episode_max_groups_surprise,
+                                  answer_epsilon=args.answer_epsilon)
         if args.td_gamma > 0:
             model.enable_td(args.td_gamma, label_learning=not args.no_td_label, lam=args.td_lambda,
                             horizon=args.td_horizon)
     act_gen = torch.Generator().manual_seed(20_000 + args.seed)
     cue_order = rng.integers(0, len(cue_rows), args.cues)
-    st = {k: [] for k in ("cue", "kind", "label", "answer", "reward", "steered")}
+    st = {k: [] for k in ("cue", "kind", "label", "answer", "reward", "steered", "policy_answer")}
     t0, k_noise = time.perf_counter(), 0
     for c, ci in enumerate(cue_order):
         lab = int(y_cue[ci])
@@ -137,8 +142,9 @@ def main(argv=None):
                     a = sample_action(ltm_net(x), act_gen)
                 r = fn(int(a[0]))
                 steered = -1
+            pol = getattr(model, "last_policy_answer", None)
             for k, v in (("cue", c), ("kind", step), ("label", lab), ("answer", int(a[0])), ("reward", r),
-                         ("steered", steered)):
+                         ("steered", steered), ("policy_answer", int(a[0]) if pol is None else pol)):
                 st[k].append(v)
         if (c + 1) % args.bin == 0:
             m = (np.array(st["kind"]) == args.delay) & (np.array(st["cue"]) >= c + 1 - args.bin)
@@ -156,6 +162,10 @@ def main(argv=None):
                "steered_cue_acc_bins": [float((st["steered"][cs & (st["cue"] // args.bin == b)] ==
                                                st["label"][cs & (st["cue"] // args.bin == b)]).mean())
                                         for b in range(args.cues // args.bin)] if args.window else None,
+               "reward_step_policy_acc": float((st["policy_answer"][rs] == st["label"][rs]).mean()),
+               "reward_step_policy_acc_bins": [float((st["policy_answer"][rs & (st["cue"] // args.bin == b)] ==
+                                                      st["label"][rs & (st["cue"] // args.bin == b)]).mean())
+                                               for b in range(args.cues // args.bin)],
                "td_updates": len(getattr(model, "td_stats", [])),
                "rollout_updates": len(getattr(model, "ep_stats", [])),
                "last_bin": bins[-1] if bins else None, "train_time": time.perf_counter() - t0}

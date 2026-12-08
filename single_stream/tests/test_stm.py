@@ -1098,6 +1098,23 @@ class TestCueWindow(unittest.TestCase):
         self.assertEqual(len(cls.ep_stats), 6)                             # reached at once: one group
         self.assertIsNotNone(cls.ep_stats[-1]["p_label"])
 
+    def test_episodic_answer_epsilon_and_surprise_cap(self):
+        cls, _ = self._cls(1)
+        cls.enable_episodic(length=2, rollouts=3, groups=1, burn_in=0, unrewarded_rate=0.0, seed=0, stop_p=1.01,
+                            max_groups=2, max_groups_surprise=4, answer_epsilon=1.0)
+        gen = torch.Generator().manual_seed(0)
+        answers, policy = [], []
+        for _ in range(40):
+            a, _ = cls.observe_cue_episodic(torch.rand(1, self.X), lambda a: 0, gen)
+            answers.append(int(a[0])); policy.append(cls.last_policy_answer)
+        self.assertGreater(len(set(answers)), 5)                           # epsilon 1: uniform over 10 classes
+        self.assertNotEqual(answers, policy)
+        n0 = len(cls.ep_stats)
+        orig = cls._learn_sequence
+        cls._learn_sequence = lambda *a: (orig(*a), 0.1)[1]                # surprising: p(label) .1
+        cls.observe_cue_episodic(torch.rand(1, self.X), lambda a: 1, gen)
+        self.assertEqual(len(cls.ep_stats) - n0, 4)                        # the surprise cap, not 2
+
     def test_episodic_unrewarded_storage(self):
         cls, _ = self._cls(1)
         cls.enable_episodic(length=2, rollouts=4, groups=1, burn_in=0, unrewarded_rate=1.0, seed=0)

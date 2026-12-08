@@ -910,7 +910,7 @@ class CLSModel(StreamModel):
         return a, r
 
     def enable_episodic(self, length=8, rollouts=16, groups=2, burn_in=2, unrewarded_rate=0.125, capacity=200,
-                        seed=0, stop_p=None, max_groups=1):
+                        seed=0, stop_p=None, max_groups=1, max_groups_surprise=None, answer_epsilon=0.0):
         """Episodic mode (cue-delay v3, Dave 8 Dec 2026; plan.md "Cue-delay task", v3): the STM learns from rollouts
         of short stored image sequences ending in a reward, not from repeated thinking on one image.
           live:    each step one ordinary episode (policy mean) with the window, as v1; the answer is sampled from its
@@ -928,6 +928,10 @@ class CLSModel(StreamModel):
         v3b (Dave 8 Dec 2026): a new rewarded sequence is replayed in groups until the mean p(label) of its rollouts'
         final outputs reaches stop_p, at most max_groups groups (v1's adaptive repeats, on sequences); the default
         (max_groups 1) is v3's single group.
+        v3c (Dave 8 Dec 2026, option a): reward-only learning kept; a constant exploration floor on the live answer (with
+        probability answer_epsilon a uniformly random class replaces the policy's sampled answer; the policy's own
+        answer is kept in last_policy_answer), and a surprising rewarded sequence (its first group's p(label) < .5)
+        gets up to max_groups_surprise groups.
         v1 and v2's learning rules are not used. The window size is the one given to enable_window."""
         if self.enc_window is None:
             raise ValueError("call enable_window first")
@@ -936,7 +940,9 @@ class CLSModel(StreamModel):
         if max_groups < 1:
             raise ValueError("max_groups >= 1")
         self.ep = dict(length=length, rollouts=rollouts, groups=groups, burn_in=burn_in, rate=unrewarded_rate,
-                       stop_p=stop_p, max_groups=max_groups)
+                       stop_p=stop_p, max_groups=max_groups, max_groups_surprise=max_groups_surprise or max_groups,
+                       epsilon=answer_epsilon)
+        self.last_policy_answer = None
         self.ep_recent = collections.deque(maxlen=length)
         self.ep_buffer = collections.deque(maxlen=capacity)
         self.ep_rng = np.random.default_rng(seed)
@@ -953,14 +959,21 @@ class CLSModel(StreamModel):
             with torch.no_grad():
                 res = self.stm.episode(x, window=w)
             a = sample_action(res["logits"][-1], gen)
+            self.last_policy_answer = int(a[0])
+            if self.ep["epsilon"] > 0 and float(torch.rand(1, generator=gen)) < self.ep["epsilon"]:
+                a = torch.randint(0, res["logits"].shape[-1], (1,), generator=gen)
             r = reward_fn(int(a[0]))
             self.enc_window.appendleft(res["final_encoding"])
             self.ep_recent.append(x)
             if len(self.ep_recent) == self.ep["length"] and (r or self.ep_rng.random() < self.ep["rate"]):
                 self.ep_buffer.append((list(self.ep_recent), int(a[0]), bool(r)))
                 new = self.ep_buffer[-1]
-                for g in range(self.ep["max_groups"] if new[2] else 1):   # adaptive repeats (v3b) on a rewarded one
+                cap, g = (self.ep["max_groups"] if new[2] else 1), 0
+                while g < cap:                                            # adaptive repeats (v3b) on a rewarded one
                     p = self._learn_sequence(*new)
+                    if g == 0 and p is not None and p < 0.5:
+                        cap = max(cap, self.ep["max_groups_surprise"])   # surprising (v3c)
+                    g += 1
                     if self.ep["stop_p"] is not None and p is not None and p >= self.ep["stop_p"]:
                         break
                 for i in self.ep_rng.integers(0, len(self.ep_buffer), self.ep["groups"] - 1):
