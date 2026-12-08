@@ -22,6 +22,10 @@ sequence repeated until p(label) >= --episode-stop-p (at most --episode-max-grou
 --stm-actor-updates. v3c: --answer-epsilon (exploration floor on the live answer; summary also gives the
 policy's own answer's accuracy, reward_step_policy_acc) and --episode-max-groups-surprise. The images' thinking
 steps are --stm-steps (k), the same live and in the rollouts.
+Ablation (--ablation-cues N; Dave 8 Dec 2026): after training, N cues (the same cues in each mode) with no learning,
+the policy's own answers, the window cleared at the start of each mode: steered (as trained); noise_unbiased (every
+non-cue step writes the LTM's unbiased encoding to the window, cutting the relay); all_unbiased (the cue step too: no
+steering in the memory at all). Reward-step accuracy per mode in summary["ablation"], answers in ablation.npz.
 Writes steps.npz (per step: cue index, step kind, label, answer, reward) and summary.json (accuracy at the reward
 step overall and per bin of --bin cues; the agent's and the unbiased LTM's accuracy on cue steps; the ceiling = the
 LTM's accuracy on the cues).
@@ -61,6 +65,8 @@ def parse_args(argv=None):
     p.add_argument("--episode-max-groups", type=int, default=1, help="v3b: cap on its groups (1: v3)")
     p.add_argument("--episode-max-groups-surprise", type=int, default=None, help="v3c: cap when its first p(label) < .5")
     p.add_argument("--answer-epsilon", type=float, default=0.0, help="v3c: live answer uniformly random with this probability")
+    p.add_argument("--ablation-cues", type=int, default=0,
+                   help="cls: after training, this many cues per ablation mode (no learning; see the docstring)")
     p.add_argument("--td-lambda", type=float, default=0.0, help="v2 option 1: λ of the truncated λ-return")
     p.add_argument("--td-horizon", type=int, default=1, help="v2 option 1: steps kept (each updated this many steps late)")
     args = p.parse_args(argv)
@@ -151,6 +157,27 @@ def main(argv=None):
             log(f"cues {c + 1}: reward-step accuracy {np.mean(np.array(st['reward'])[m]):.3f}  "
                 f"{time.perf_counter() - t0:.0f}s")
     st = {k: np.array(v) for k, v in st.items()}
+    ablation, abl_steps = {}, {}
+    if args.ablation_cues and args.model == "cls":
+        k_ab = 0
+        x_noise_ab = featurize(pre, torch.rand(args.ablation_cues * args.delay, x_file.shape[1],
+                                               generator=torch.Generator().manual_seed(60_000 + args.seed)))
+        ab_order = np.random.default_rng(70_000 + args.seed).integers(0, len(cue_rows), args.ablation_cues)
+        for mode in ("steered", "noise_unbiased", "all_unbiased"):
+            model.enc_window.clear()
+            gen_ab = torch.Generator().manual_seed(80_000 + args.seed)
+            ok = []
+            for c, ci in enumerate(ab_order):
+                for step in range(args.delay + 1):
+                    x = x_cue[ci:ci + 1] if step == 0 else x_noise_ab[(c * args.delay + step - 1):(c * args.delay + step)]
+                    write = "steered" if mode == "steered" or (mode == "noise_unbiased" and step == 0) else "unbiased"
+                    a = model.observe_cue_eval(x, gen_ab, write)
+                    if step == args.delay:
+                        ok.append(int(a[0]) == int(y_cue[ci]))
+            ablation[mode] = float(np.mean(ok))
+            abl_steps[mode] = np.array(ok)
+            log(f"ablation {mode}: reward-step accuracy {ablation[mode]:.3f}")
+        np.savez(os.path.join(args.out, "ablation.npz"), **abl_steps)
     np.savez(os.path.join(args.out, "steps.npz"), **st)
     rs = st["kind"] == args.delay
     cs = st["kind"] == 0
@@ -166,6 +193,7 @@ def main(argv=None):
                "reward_step_policy_acc_bins": [float((st["policy_answer"][rs & (st["cue"] // args.bin == b)] ==
                                                       st["label"][rs & (st["cue"] // args.bin == b)]).mean())
                                                for b in range(args.cues // args.bin)],
+               "ablation": ablation or None,
                "td_updates": len(getattr(model, "td_stats", [])),
                "rollout_updates": len(getattr(model, "ep_stats", [])),
                "last_bin": bins[-1] if bins else None, "train_time": time.perf_counter() - t0}

@@ -980,6 +980,26 @@ class CLSModel(StreamModel):
                     self._learn_sequence(*self.ep_buffer[i])
         return a, r
 
+    @torch.no_grad()
+    def observe_cue_eval(self, x, gen, write="steered"):
+        """Cue-delay ablation (Dave 8 Dec 2026): one step with no learning and no storing; the policy's own answer
+        (no exploration floor). write: "steered" puts this step's final steered encoding in the window, as in
+        training; "unbiased" puts the LTM's unbiased encoding of x there instead (an intervention by the harness, which
+        cuts what the STM's steering wrote). Returns the answer [1]."""
+        w = self.window_vector()
+        with side_context(self.side):
+            res = self.stm.episode(x, window=w)
+            a = sample_action(res["logits"][-1], gen)
+            if write == "steered":
+                enc = res["final_encoding"]
+            elif write == "unbiased":
+                out = self.stm._ltm(x, None)
+                enc = torch.cat([out["features"], out["logits"]], dim=1)
+            else:
+                raise ValueError(write)
+        self.enc_window.appendleft(enc)
+        return a
+
     def _learn_sequence(self, xs, answer, rewarded):
         """One group of rollouts of a stored sequence and its update (see enable_episodic). Returns the rollouts' mean
         p(label) of the final output for a rewarded sequence (before the update), else None."""

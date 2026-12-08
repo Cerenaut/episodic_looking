@@ -1115,6 +1115,19 @@ class TestCueWindow(unittest.TestCase):
         cls.observe_cue_episodic(torch.rand(1, self.X), lambda a: 1, gen)
         self.assertEqual(len(cls.ep_stats) - n0, 4)                        # the surprise cap, not 2
 
+    def test_cue_eval_write_modes(self):
+        cls, net = self._cls(1)
+        gen = torch.Generator().manual_seed(0)
+        x = torch.rand(1, self.X)
+        cls.observe_cue_eval(x, gen, "unbiased")
+        out = cls.stm._ltm(x, None)
+        torch.testing.assert_close(cls.enc_window[0], torch.cat([out["features"], out["logits"]], dim=1))
+        before = [p.detach().clone() for p in cls.stm.model.get_trainable_parameters()]
+        cls.observe_cue_eval(x, gen, "steered")
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(before, cls.stm.model.get_trainable_parameters())))
+        with self.assertRaises(ValueError):
+            cls.observe_cue_eval(x, gen, "other")
+
     def test_episodic_unrewarded_storage(self):
         cls, _ = self._cls(1)
         cls.enable_episodic(length=2, rollouts=4, groups=1, burn_in=0, unrewarded_rate=1.0, seed=0)
