@@ -594,9 +594,11 @@ class BufferedReplayLTM(StreamModel):
         """Sparse-reward task (Dave 1 Dec 2026), one sample: the action is drawn from the softmax of the LTM's output
         (`gen`); reward_fn(action) -> 1 or 0. The LTM learns only from rewarded outcomes: a rewarded sample is stored
         with its action as the label; an unrewarded one is not stored. Sleeps keep their period in exposures.
-        Returns (action [1], reward)."""
-        if self.live:
-            raise ValueError("the sparse-reward task has no --replay-live")
+        Returns (action [1], reward).
+        ER (--replay-live; Dave 10 Dec 2026): a rewarded live sample also joins each of its updates' batches with the
+        action as its label, as the live sample does in observe; an unrewarded one does not (no label is known)."""
+        if self.live and self.elig is not None:
+            raise ValueError("--replay-live with the eligibility trace is not supported")
         with torch.no_grad():
             self.net.eval()
             logits = self.net(x)
@@ -607,7 +609,7 @@ class BufferedReplayLTM(StreamModel):
         if self.elig is not None:
             for xn, yn in self.elig.step(x, r, a):
                 self.buffer.write((xn, yn), self.novelty(self.predict(xn), yn))
-        self.advance(len(x))
+        self.advance(len(x), (x, a) if (self.live and r) else None)
         return a, r
 
     elig = None  # an EligibilityTrace: credited samples go into the buffer (the LTM alone's pseudo-labels)

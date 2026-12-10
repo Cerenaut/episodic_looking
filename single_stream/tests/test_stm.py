@@ -681,6 +681,23 @@ class TestRewardTask(unittest.TestCase):
         (_, by), _ = ltm.buffer.sample(1)
         self.assertEqual(int(by[0]), int(a[0]))
 
+    def test_er_trains_on_the_live_sample_only_when_rewarded(self):
+        """ER under sparse reward (Dave 10 Dec 2026): a rewarded live sample joins its update's batch, labelled with the
+        answer; an unrewarded one does not."""
+        net, _ = make_stm()
+        buffer = PriorityBuffer(50, part_specs(torch.rand(1, self.X), torch.zeros(1, dtype=torch.long)))
+        ltm = BufferedReplayLTM(net, lr=0.01, buffer=buffer, batch=3, period=1, live=True)
+        gen = torch.Generator().manual_seed(0)
+        seen = []
+        orig = ltm._replay_step
+        ltm._replay_step = lambda live=None: (seen.append(live), orig(live))[1]
+        ltm.observe_reward(torch.rand(1, self.X), lambda act: 1, gen)
+        a, _ = ltm.observe_reward(torch.rand(1, self.X), lambda act: 1, gen)
+        self.assertIsNotNone(seen[-1])
+        self.assertEqual(int(seen[-1][1][0]), int(a[0]))
+        ltm.observe_reward(torch.rand(1, self.X), lambda act: 0, gen)
+        self.assertIsNone(seen[-1])
+
     def test_zero_for_updates_only_when_the_answer_repeats(self):
         torch.manual_seed(0)
         net, stm = make_stm(steps=2, history=2)
