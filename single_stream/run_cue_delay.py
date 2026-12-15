@@ -25,7 +25,9 @@ steps are --stm-steps (k), the same live and in the rollouts.
 Ablation (--ablation-cues N; Dave 8 Dec 2026): after training, N cues (the same cues in each mode) with no learning,
 the policy's own answers, the window cleared at the start of each mode: steered (as trained); noise_unbiased (every
 non-cue step writes the LTM's unbiased encoding to the window, cutting the relay); all_unbiased (the cue step too: no
-steering in the memory at all). Reward-step accuracy per mode in summary["ablation"], answers in ablation.npz.
+steering in the memory at all); late_unbiased (Dave 15 Dec 2026, the multi-hop test: only the steps after the cue
+has left the window, step > w, write the unbiased encoding, so with d >= 2w + 1 the answer can reach the cue only through
+a memory written from a memory). Reward-step accuracy per mode in summary["ablation"], answers in ablation.npz.
 Writes steps.npz (per step: cue index, step kind, label, answer, reward) and summary.json (accuracy at the reward
 step overall and per bin of --bin cues; the agent's and the unbiased LTM's accuracy on cue steps; the ceiling = the
 LTM's accuracy on the cues).
@@ -163,14 +165,17 @@ def main(argv=None):
         x_noise_ab = featurize(pre, torch.rand(args.ablation_cues * args.delay, x_file.shape[1],
                                                generator=torch.Generator().manual_seed(60_000 + args.seed)))
         ab_order = np.random.default_rng(70_000 + args.seed).integers(0, len(cue_rows), args.ablation_cues)
-        for mode in ("steered", "noise_unbiased", "all_unbiased"):
+        for mode in ("steered", "noise_unbiased", "all_unbiased", "late_unbiased"):
             model.enc_window.clear()
             gen_ab = torch.Generator().manual_seed(80_000 + args.seed)
             ok = []
             for c, ci in enumerate(ab_order):
                 for step in range(args.delay + 1):
                     x = x_cue[ci:ci + 1] if step == 0 else x_noise_ab[(c * args.delay + step - 1):(c * args.delay + step)]
-                    write = "steered" if mode == "steered" or (mode == "noise_unbiased" and step == 0) else "unbiased"
+                    if mode == "late_unbiased":   # only the steps after the cue has left the window (step > w)
+                        write = "unbiased" if step > args.window else "steered"
+                    else:
+                        write = "steered" if mode == "steered" or (mode == "noise_unbiased" and step == 0) else "unbiased"
                     a = model.observe_cue_eval(x, gen_ab, write)
                     if step == args.delay:
                         ok.append(int(a[0]) == int(y_cue[ci]))
