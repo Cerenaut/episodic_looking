@@ -11,7 +11,7 @@ We show that on an image classification task, the resulting CLS model is resista
 
 All experiments are online, with the model updated each step of each episode. Single-stream experiments also have minibatch size = 1, i.e. replicating the learning conditions of a single mobile robot who must continually learn about its changing world.
 
-Arxiv preprint: [https://TODO](https://TODO)
+Arxiv preprint: [https://arxiv.org/abs/2610.38577](https://arxiv.org/abs/2610.38577)
 
 ## Getting started
 Download the Cifar-100 dataset from [https://cave.cs.toronto.edu/kriz/cifar.html](https://cave.cs.toronto.edu/kriz/cifar.html); it is required by the code. Set variables `data_file_path` and `CIFAR_DATA_FILE_PATH` to the location of the downloaded binary file.
