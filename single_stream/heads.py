@@ -299,7 +299,7 @@ class HeadModel(StreamModel):
             r = reward_fn(int(a[0]))
             f = self._features(x)
             self.head.observe_input(f)
-            if r:
+            if r > 0:  # -1 (Dave 17 Dec 2026) gives no label: not learnt
                 for _ in range(self.repeats):
                     self.head.fit(f, a)
             self.replay_pending += self.replay
@@ -310,7 +310,7 @@ class HeadModel(StreamModel):
                 parts, _ = self.ltm.buffer.sample(1, generator=self.side and self.side.gen)
                 self.head.fit(self._features(parts[0]), parts[1])
         before = self.ltm.updates
-        if r:
+        if r > 0:
             self.ltm.buffer.write((x, a), self.ltm.novelty(self.ltm.predict(x), a))
         self.ltm.advance(len(x))
         if self.reset_on_sleep and self.ltm.updates > before:

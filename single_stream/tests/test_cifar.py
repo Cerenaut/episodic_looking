@@ -267,3 +267,44 @@ class TestRewardTaskStream(unittest.TestCase):
         self.assertAlmostEqual(m["acc"], 4 / 6)
         # history: .5 at first, label 0 revealed at 2 and 3 -> right at 3, 4; wrong at 5, 6; revealed 1 at 7 -> wrong
         self.assertAlmostEqual(m["history_acc"], (0.5 + 1 + 1 + 0 + 0 + 0) / 6)
+
+
+class TestGroupSchedule(unittest.TestCase):
+    """The 3-way sparse-reward stream (Dave 17 Dec 2026)."""
+
+    def setUp(self):
+        self.fine, self.coarse = fake_cifar()
+        self.train, _ = cifar.validation_split(self.fine, 100)
+
+    def test_phases_cut_and_labels(self):
+        g = (3, 7, 11)
+        first = tuple(cifar.fine_of(self.coarse, self.fine, c)[2] for c in g)
+        s = cifar.make_group_schedule(g, self.fine, self.coarse, self.train, 0, 2, 4.0, first, intro_phases=2, per_class=256)
+        kinds = [p["kind"] for p in s["phases"]]
+        self.assertEqual(kinds, ["pretrain", "intro", "intro", "resilience"])
+        self.assertEqual(s["phases"][1]["new"], list(first))                 # the remap classes first
+        self.assertEqual(s["phases"][3]["new"], s["phases"][1]["new"])
+        for p in s["phases"][1:]:
+            self.assertEqual(p["length"], 3 * 256)                           # each new class cut at 256 images
+            seg = s["stream"][p["start"]:p["start"] + p["length"]]
+            self.assertEqual(sorted(set(self.fine[seg].tolist())), sorted(p["new"]))
+            self.assertEqual(len(set(seg.tolist())), len(seg))               # each image once per phase
+        self.assertEqual(len(s["pretrain"]), 3)
+        self.assertEqual(sum(p["length"] for p in s["phases"]), len(s["stream"]))
+        y = cifar.label(self.coarse[s["stream"]], g)
+        self.assertEqual(sorted(set(y.tolist())), [0, 1, 2])
+        # the resilience phase re-presents the same images
+        a, b = s["phases"][1], s["phases"][3]
+        self.assertEqual(sorted(s["stream"][a["start"]:a["start"] + a["length"]].tolist()),
+                         sorted(s["stream"][b["start"]:b["start"] + b["length"]].tolist()))
+
+    def test_controls_and_penalty_rate(self):
+        self.assertEqual(cifar._controls([5, 9]), [("5", ["9"]), ("9", ["5"])])
+        self.assertEqual(cifar._controls([1, 2, 3])[0], ("1", ["2", "3"]))
+        ph = [{"kind": "pretrain", "start": 0, "length": 2}, {"kind": "intro", "start": 2, "length": 4, "new": [1, 2, 3]}]
+        steps = {"t": np.arange(2, 6), "y": np.array([0, 1, 2, 0]), "action": np.array([0, 2, 2, 1]),
+                 "reward": np.array([1, -1, 0, 0]), "draw": np.array([True, False, True, False]), "cluster": np.arange(4)}
+        m = cifar.reward_task_metrics(steps, ph)["1"]
+        self.assertAlmostEqual(m["reward_rate"], 0.25)
+        self.assertAlmostEqual(m["penalty_rate"], 0.25)
+

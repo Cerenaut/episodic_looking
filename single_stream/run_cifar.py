@@ -30,7 +30,8 @@ from single_stream.run_stream import Tee, build_model, build_parser, rng_neutral
 
 def parse_args(argv=None):
     p = build_parser(__doc__)
-    p.add_argument("--pair", required=True, help="two coarse class indices, a,b (label 0 = a, 1 = b)")
+    p.add_argument("--pair", required=True, help="two coarse class indices, a,b (label 0 = a, 1 = b); or three, a,b,c "
+                   "(the 3-way sparse-reward task, Dave 17 Dec 2026: cifar.make_group_schedule)")
     p.add_argument("--cifar-root", default=os.path.expanduser("~/dev/claude/cifar-100-python"))
     p.add_argument("--pretrain-epochs", type=int, default=10, help="epochs of the pre-training classes' stream")
     p.add_argument("--paired", action="store_true",
@@ -61,7 +62,14 @@ def parse_args(argv=None):
     g.add_argument("--trace-to", default="stm", choices=("stm", "ltm", "both"),
                    help="cls: where credited samples go (the STM thinks on them; the LTM's buffer stores them); "
                         "buffered (LTM alone): always the buffer")
+    g.add_argument("--penalty-p", type=float, default=None,
+                   help="sparse reward: a wrong answer gets -1 with this probability (Dave 17 Dec 2026)")
+    g.add_argument("--no-penalty-learning", action="store_true", help="cls: the RL-STM ignores -1 (an ablation)")
+    g.add_argument("--intro-phases", type=int, default=2, help="3-way task: introduction phases")
+    g.add_argument("--per-class", type=int, default=256, help="3-way task: images of each introduced class")
     args = p.parse_args(argv)
+    if len(args.pair.split(",")) == 3 and (args.reward_p is None or args.cluster_mean is None):
+        p.error("a 3-way --pair is the sparse-reward task: give --reward-p and --cluster-mean")
     if args.reward_p is not None:
         if not args.paired:
             p.error("--reward-p needs --paired")
@@ -86,10 +94,13 @@ def main(argv=None):
     data = cifar.load_cifar100(args.cifar_root)
     x_file, fine, coarse = data["train"]
     train_idx, val_idx = cifar.validation_split(fine, args.val_per_class, args.split_seed)
-    sched = cifar.make_schedule(pair, fine, coarse, train_idx, args.seed, args.cluster_size, args.pretrain_epochs,
-                                args.share, args.paired,
-                                None if args.first_pair is None else tuple(int(v) for v in args.first_pair.split(",")),
-                                args.cluster_mean if args.reward_p is not None else None)
+    first = None if args.first_pair is None else tuple(int(v) for v in args.first_pair.split(","))
+    if len(pair) == 3:
+        sched = cifar.make_group_schedule(pair, fine, coarse, train_idx, args.seed, args.pretrain_epochs,
+                                          args.cluster_mean, first, args.intro_phases, args.per_class)
+    else:
+        sched = cifar.make_schedule(pair, fine, coarse, train_idx, args.seed, args.cluster_size, args.pretrain_epochs,
+                                    args.share, args.paired, first, args.cluster_mean if args.reward_p is not None else None)
     task = args.reward_p is not None
     pretrain_len = sched["phases"][0]["length"]
     args.stm_delay = args.head_delay = pretrain_len  # the STM variants come online when the pre-training ends
@@ -101,6 +112,9 @@ def main(argv=None):
         # whether a right answer at each stream position is rewarded: fixed per seed, the same for every model
         draws = np.random.default_rng([args.seed, 1]).random(len(stream)) < args.reward_p
         np.save(os.path.join(args.out, "reward_draws.npy"), draws)
+        # whether a wrong answer there gets -1 (Dave 17 Dec 2026): fixed per seed, independent of the reward draws
+        pen = (np.random.default_rng([args.seed, 2]).random(len(stream)) < args.penalty_p) if args.penalty_p else \
+            np.zeros(len(stream), dtype=bool)
         act_gen = torch.Generator().manual_seed(20_000 + args.seed)  # the answers drawn from the output softmax
         steps = {k: [] for k in ("t", "fine", "y", "action", "reward", "draw", "cluster")}
     sched["stream_sha256"] = cifar.stream_hash(stream)
@@ -123,8 +137,8 @@ def main(argv=None):
         x_te, f_te, c_te = data["test"]
         ev = np.flatnonzero(np.isin(f_te, classes))
         x_ev, f_ev, c_ev = featurize(pre, x_te[ev]), f_te[ev], c_te[ev]
-    evals = StreamDataset(x_ev, cifar.label(c_ev, pair), f_ev, 2, "eval")
-    train = StreamDataset(x_tr, y_tr, fine[tr_rows], 2, "train")
+    evals = StreamDataset(x_ev, cifar.label(c_ev, pair), f_ev, len(pair), "eval")
+    train = StreamDataset(x_tr, y_tr, fine[tr_rows], len(pair), "train")
     model = build_model(args, train, (pre.num_tokens, pre.channels))
     if task and args.model == "cls":
         from single_stream.buffers import RingBuffer, part_specs
@@ -133,6 +147,8 @@ def main(argv=None):
                                             seed=args.seed + 2), args.store_unrewarded, 30_000 + args.seed)
     if task and args.model == "cls" and args.no_unrewarded_learning:
         model.learn_zeros = False
+    if task and args.model == "cls":
+        model.learn_penalty = not args.no_penalty_learning
     if task and args.trace_window > 0:
         from single_stream.models import EligibilityTrace
         weights = [float(v) for v in args.trace_weights.split(",")][:args.trace_window]
@@ -141,7 +157,7 @@ def main(argv=None):
             model.enable_trace(trace, args.trace_to)
         else:
             model.elig = trace
-    log(f"pair {pair} ({data['coarse_names'][pair[0]]} vs {data['coarse_names'][pair[1]]})  seed {args.seed}  "
+    log(f"pair {pair} ({' vs '.join(data['coarse_names'][c] for c in pair)})  seed {args.seed}  "
         f"c {args.cluster_size}  order {sched['order']}  stream {len(stream)} (pre-training {pretrain_len})  "
         f"eval {args.eval_split} {len(evals)}  sha256 {sched['stream_sha256'][:12]}  memory {model.memory_values() / 1e6:.2f}M")
 
@@ -228,7 +244,9 @@ def main(argv=None):
             t0 = time.perf_counter()
             if task and ph["kind"] != "pretrain":
                 pos, yy = ph["start"] + j, int(y_tr[r])
-                a, rew = model.observe_reward(x_tr[r:r + 1], lambda act: int(act == yy and draws[pos]), act_gen)
+                a, rew = model.observe_reward(
+                    x_tr[r:r + 1], lambda act: 1 if (act == yy and draws[pos]) else (-1 if (act != yy and pen[pos]) else 0),
+                    act_gen)
                 pred = a
                 for k, v in (("t", pos), ("fine", int(fine[idx])), ("y", yy), ("action", int(a[0])),
                              ("reward", rew), ("draw", bool(draws[pos])), ("cluster", int(clusters[pos]))):

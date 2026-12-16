@@ -698,6 +698,39 @@ class TestRewardTask(unittest.TestCase):
         ltm.observe_reward(torch.rand(1, self.X), lambda act: 0, gen)
         self.assertIsNone(seen[-1])
 
+    def test_penalty_is_not_a_reward_for_the_ltm(self):
+        """3-way sparse reward (Dave 17 Dec 2026): -1 gives no label, so the LTM stores nothing for it."""
+        net, _ = make_stm()
+        ltm = self._ltm(net)
+        gen = torch.Generator().manual_seed(0)
+        for r in (-1, -1, 1, 0):
+            ltm.observe_reward(torch.rand(1, self.X), lambda act, r=r: r, gen)
+        self.assertEqual(ltm.buffer.written, 1)
+
+    def test_rl_stm_thinks_away_from_a_penalised_answer(self):
+        net, stm = make_stm(steps=2, history=2)
+        spec = part_specs(torch.rand(1, self.X), torch.zeros(1, dtype=torch.long))
+        ltm = BufferedReplayLTM(net, lr=0.01, buffer=PriorityBuffer(50, spec), batch=4, period=100)
+        cls = CLSModel(ltm, stm, repeats=8, block=4, stop_p=0.999, patience=0)
+        cls.enable_reward_task(RingBuffer(20, spec, seed=0), store_p=0.0, seed=0)
+        cls.learn_zeros = False
+        cls.stm_delay = 0
+        gen = torch.Generator().manual_seed(0)
+        x = torch.rand(1, self.X)
+        cls.observe_reward(x, lambda act: -1, gen)
+        self.assertEqual(cls.live_episodes, 0)                      # learn_penalty off: -1 is ignored
+        cls.learn_penalty = True
+        cls.observe_reward(x, lambda act: -1, gen)
+        self.assertEqual(cls.live_episodes, 8)                      # thinks away (stop_p unreachable: the cap)
+        self.assertEqual(ltm.buffer.written, 0)                     # and the LTM stores nothing
+
+    def test_avoid_score_is_one_minus_p(self):
+        net, stm = make_stm(steps=2, history=2)
+        logits = torch.tensor([[2.0, 0.0, -1.0]])
+        stm.model.config.reward_type = "accuracy"
+        q = stm.model.avoid_score(logits, torch.tensor([0]))
+        self.assertAlmostEqual(float(q), float(1 - torch.softmax(logits, 1)[0, 0]), places=6)
+
     def test_zero_for_updates_only_when_the_answer_repeats(self):
         torch.manual_seed(0)
         net, stm = make_stm(steps=2, history=2)

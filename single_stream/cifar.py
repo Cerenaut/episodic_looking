@@ -178,14 +178,76 @@ def stream_hash(stream):
 
 
 def label(coarse, pair):
-    """Binary target: 0 for side a's coarse class, 1 for side b's."""
-    return torch.from_numpy((np.asarray(coarse) == pair[1]).astype(np.int64))
+    """Target: the index of the sample's coarse class in `pair` (2 classes: 0 for side a, 1 for side b; 3 for a
+    triple, Dave 17 Dec 2026). Coarse classes outside `pair` must not occur."""
+    pair = list(pair)
+    if len(pair) == 2:
+        return torch.from_numpy((np.asarray(coarse) == pair[1]).astype(np.int64))
+    index = {int(c): i for i, c in enumerate(pair)}
+    return torch.from_numpy(np.array([index[int(c)] for c in np.asarray(coarse)], dtype=np.int64))
+
+
+def make_group_schedule(group, fine, coarse, train_idx, seed, pretrain_epochs, cluster_mean, first=None, intro_phases=2,
+                        per_class=256):
+    """The 3-way sparse-reward stream (Dave 17 Dec 2026; plan.md "Sparse reward, 3-way"): k coarse classes, labels
+    their index in `group`. Pre-training on one fine class of each (pretrain_epochs epochs, clusters of geometric
+    length as the phases); then `intro_phases` phases, each introducing one new fine class of each coarse class,
+    every new class cut at `per_class` images (its first per_class in a seeded order), in geometric clusters of mean
+    cluster_mean (geometric_clusters); then the resilience phase re-presents the first phase's classes, the same
+    images, reshuffled. first: one fine class per coarse class, introduced in the first phase (the remap classes).
+    Same keys as make_schedule's paired output ('pairs' holds each phase's group of new classes)."""
+    rng = np.random.default_rng(seed)
+    k = len(group)
+    order = {}
+    for i, c in enumerate(group):
+        fs = fine_of(coarse, fine, c)
+        if first is None:
+            order[i] = [int(f) for f in rng.permutation(fs)]
+        else:
+            if first[i] not in fs:
+                raise ValueError(f"first class {first[i]} is not a fine class of coarse class {c}")
+            rest = [int(f) for f in rng.permutation([f for f in fs if f != first[i]])]
+            order[i] = rest[:1] + [int(first[i])] + rest[1:]
+    if intro_phases > FINE_PER_COARSE - 1:
+        raise ValueError(f"at most {FINE_PER_COARSE - 1} introduction phases")
+    pretrain = [order[i][0] for i in range(k)]
+    groups = [[order[i][j] for i in range(k)] for j in range(1, intro_phases + 1)]
+    intros = [f for g in groups for f in g]
+    by_class = {f: train_idx[fine[train_idx] == f] for f in pretrain}
+    for f in intros:
+        idx = train_idx[fine[train_idx] == f]
+        by_class[f] = idx[np.sort(rng.permutation(len(idx))[:per_class])]
+    stream, phases, clusters, n_clusters = [], [], [], 0
+    for _ in range(pretrain_epochs):
+        seg, ids = geometric_clusters({f: rng.permutation(by_class[f]) for f in pretrain}, cluster_mean, rng)
+        stream.append(seg)
+    phases.append({"kind": "pretrain", "new": None, "start": 0, "length": int(sum(len(s) for s in stream))})
+    clusters.append(np.full(phases[0]["length"], -1, dtype=np.int64))
+    for kind, g in [("intro", g) for g in groups] + [("resilience", groups[0])]:
+        start = int(sum(len(s) for s in stream))
+        seg, ids = geometric_clusters({f: rng.permutation(by_class[f]) for f in g}, cluster_mean, rng)
+        stream.append(seg)
+        clusters.append(ids + n_clusters)
+        n_clusters += int(ids.max()) + 1
+        phases.append({"kind": kind, "new": [int(f) for f in g], "start": start, "length": len(seg)})
+    return {"pair": [int(c) for c in group], "seed": int(seed), "cluster_size": 0, "pretrain_epochs": int(pretrain_epochs),
+            "paired": True, "group": True, "order": {str(i): v for i, v in order.items()}, "pretrain": pretrain,
+            "introductions": intros, "pairs": groups, "phases": phases, "stream": np.concatenate(stream).astype(np.int64),
+            "first": None if first is None else [int(f) for f in first], "cluster_mean": float(cluster_mean),
+            "per_class": int(per_class), "clusters": np.concatenate(clusters)}
 
 
 def score(records, phases, points=POINTS):
     if phases and any(isinstance(ph["new"], list) for ph in phases):
         return score_paired(records, phases, points)
     return score_single(records, phases, points)
+
+
+def _controls(new):
+    """Each new class of a phase with its controls: the other new classes (a pair: the partner; Dave 17 Dec 2026: a
+    triple: the mean over the other two). [(f, [g...])] as strings."""
+    new = [str(f) for f in new]
+    return [(f, [g for g in new if g != f]) for f in new]
 
 
 def score_paired(records, phases, points=POINTS, every=64):
@@ -224,26 +286,26 @@ def score_paired(records, phases, points=POINTS, every=64):
         if rs[-1] not in regular:
             regular.append(rs[-1])
         wm, wg = [], []
-        for f, g in (ph["new"], ph["new"][::-1]):
-            f, g = str(f), str(g)
+        for f, gs in _controls(ph["new"]):
             for r in regular:
                 if r["n"][f] > 0 and r["mem"][f] is not None:
-                    wm.append(0.5 * (r["mem"][f] + r["acc"][g]))
-                    wg.append(0.5 * (r["acc"][f] + r["acc"][g]))
+                    ag = float(np.mean([r["acc"][g] for g in gs]))
+                    wm.append(0.5 * (r["mem"][f] + ag))
+                    wg.append(0.5 * (r["acc"][f] + ag))
         if ph["kind"] != "resilience":
             whole["Memorisation (whole phase)"].append(np.mean(wm) if wm else np.nan)
             whole["Generalisation (whole phase)"].append(np.mean(wg) if wg else np.nan)
             intro_index.append(i)
         mem, gen, zero = [], [], []
-        for f, g in (ph["new"], ph["new"][::-1]):
-            f, g = str(f), str(g)
+        for f, gs in _controls(ph["new"]):
             at = {}
             for r in rs:
                 at.setdefault(r["n"][f], r)
             for n in points:
                 if n in at:
-                    mem.append(0.5 * (at[n]["mem"][f] + at[n]["acc"][g]))
-                    gen.append(0.5 * (at[n]["acc"][f] + at[n]["acc"][g]))
+                    ag = float(np.mean([at[n]["acc"][g] for g in gs]))
+                    mem.append(0.5 * (at[n]["mem"][f] + ag))
+                    gen.append(0.5 * (at[n]["acc"][f] + ag))
             zero.append(rs[0]["acc"][f])
         if ph["kind"] == "resilience":
             res.append(np.mean(gen))
@@ -375,7 +437,7 @@ def reward_task_metrics(steps, phases):
                     reward it is an upper bound for history alone (plan.md: 1 - .5 / (1 + p(m - 1)) for long phases)
     """
     t, y, a, r, d, c = (np.asarray(steps[k]) for k in ("t", "y", "action", "reward", "draw", "cluster"))
-    keys = ("reward_rate", "acc", "cold_acc", "warm_acc", "cold_frac", "cold_run_acc", "history_acc")
+    keys = ("reward_rate", "penalty_rate", "acc", "cold_acc", "warm_acc", "cold_frac", "cold_run_acc", "history_acc")
     f = lambda v: float(np.mean(v)) if len(v) else float("nan")
     out = {}
     for i, ph in enumerate(phases):
@@ -387,13 +449,14 @@ def reward_task_metrics(steps, phases):
         yy, aa, rr, dd, cc = y[m], a[m], r[m], d[m], c[m]
         right = aa == yy
         runs = np.concatenate([[0], np.cumsum(yy[1:] != yy[:-1])])
-        cold, cold_run = _cold(cc, rr), _cold(runs, rr)
+        pos = (rr > 0).astype(rr.dtype)  # -1 (a penalty, Dave 17 Dec 2026) is not a reward here
+        cold, cold_run = _cold(cc, pos), _cold(runs, pos)
         last, hist = -1, []
         for k in range(len(yy)):
             hist.append(last == yy[k] if last >= 0 else 0.5)
             if dd[k]:
                 last = int(yy[k])
-        out[str(i)] = {"kind": ph["kind"], "steps": int(m.sum()), "reward_rate": f(rr), "acc": f(right),
+        out[str(i)] = {"kind": ph["kind"], "steps": int(m.sum()), "reward_rate": f(rr > 0), "penalty_rate": f(rr < 0), "acc": f(right),
                        "cold_acc": f(right[cold]), "warm_acc": f(right[~cold]), "cold_frac": f(cold),
                        "cold_run_acc": f(right[cold_run]), "history_acc": f(np.array(hist, dtype=float))}
     intro = [v for v in out.values() if v["kind"] == "intro"]

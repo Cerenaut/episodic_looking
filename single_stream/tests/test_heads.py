@@ -209,3 +209,6 @@ class TestHeadRewardTask(unittest.TestCase):
         self.assertEqual(ltm.buffer.written, 3)
         x = torch.rand(1, 49 * 8)
         self.assertTrue(torch.equal(m.observe_reward(x, lambda act: 0)[0], m.predict(x).argmax(1)))
+        m.observe_reward(torch.rand(1, 49 * 8), lambda act: -1)     # a penalty (Dave 17 Dec 2026) is not learnt
+        self.assertEqual(len(m.head.labels), 3)
+        self.assertEqual(ltm.buffer.written, 3)

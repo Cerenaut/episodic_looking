@@ -398,6 +398,16 @@ class MnistModel:
         max_entropy = torch.log(torch.tensor(float(self.config.num_classes)))
         return 1.0 - entropy / max_entropy
 
+    def avoid_score(self, logits, avoid) -> torch.Tensor:
+        """The per-step score of thinking away from a wrong answer (Dave 17 Dec 2026, the 3-way sparse-reward task's
+        -1): q = 1 - p(avoid), in the composite form of accuracy-log (q + w (log q - floor) / |floor|) under that
+        reward type, so a confidently wrong LTM still gives a gradient; q itself under the others."""
+        q = (1.0 - F.softmax(logits, dim=1).gather(1, avoid[:, None]).squeeze(1)).clamp(min=1e-12)
+        if self.config.reward_type == MnistModel.REWARD_TYPE_ACCURACY_LOG:
+            floor = self.config.log_p_floor
+            return q + self.config.log_weight * (q.log().clamp(min=floor) - floor) / abs(floor)
+        return q
+
     def step_score(self, logits, targets) -> torch.Tensor:
         """The un-differenced per-step quantity the reward is built from."""
         if self.config.reward_type in (MnistModel.REWARD_TYPE_ENTROPY, MnistModel.REWARD_TYPE_ENTROPY_IMPROVEMENT):

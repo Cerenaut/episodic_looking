@@ -140,7 +140,7 @@ class RLSTM:
         return self.ltm.run(x, bias)
 
     def episode(self, x, y=None, learn=False, sample=None, defer=False, zero_for=None, generator=None, prev=None,
-                window=None, collect=False):
+                window=None, collect=False, avoid=None):
         """
         x: [B, ...] LTM inputs; y: [B] labels (training) or None. learn requires y or zero_for. sample: draw the bias
         from the policy (default: in training, or when eval_bias is "sample"). Returns a dict of per-step diagnostics:
@@ -161,12 +161,15 @@ class RLSTM:
         step's observation in place of re-biased context images (prev). result["final_encoding"] is this episode's
         own [features, logits] after the final bias, for the window of later steps.
 
+        avoid: [B] answers that earned a penalty (the 3-way sparse-reward task, Dave 17 Dec 2026): no label; each step's
+        score is the model's avoid_score, 1 - p(avoid) in the reward's form, so learning steers the LTM off them.
+
         collect (no label, no learning; cue-delay v2, Dave 7 Dec 2026): result["deferred"] holds what td_update needs
         to update on this episode later, once its stream return is known (inputs, value windows, step inputs,
         actions, their log-probabilities, and each step's actor and critic cliques, step-major).
         """
-        if learn and y is None and zero_for is None:
-            raise ValueError("learning needs the label (or zero_for, an unrewarded action)")
+        if learn and y is None and zero_for is None and avoid is None:
+            raise ValueError("learning needs the label (or zero_for, an unrewarded action, or avoid, a penalised one)")
         if zero_for is not None and (y is not None or defer or len(x) != 1):
             raise ValueError("zero_for: one sample, no label, no deferred update")
         cfg = self.model.config
@@ -238,6 +241,11 @@ class RLSTM:
             rewards = torch.zeros(T, B)
             returns = self.model.returns(rewards, result["values"])
             result.update({"rewards": rewards, "returns": returns})
+        elif avoid is not None:  # Dave 17 Dec 2026: a penalised answer; each step scored on 1 - p(avoid)
+            scores = [self.model.avoid_score(lg, avoid) for lg in logits]
+            rewards = self.model.episode_rewards(scores, result["logits"].argmax(2))
+            returns = self.model.returns(rewards, result["values"])
+            result.update({"scores": torch.stack(scores), "rewards": rewards, "returns": returns})
         elif y is None:
             if collect:
                 cat = lambda a: torch.cat(a) if a[0] is not None else None
