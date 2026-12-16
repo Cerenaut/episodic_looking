@@ -67,6 +67,10 @@ def parse_args(argv=None):
     p.add_argument("--episode-max-groups", type=int, default=1, help="v3b: cap on its groups (1: v3)")
     p.add_argument("--episode-max-groups-surprise", type=int, default=None, help="v3c: cap when its first p(label) < .5")
     p.add_argument("--answer-epsilon", type=float, default=0.0, help="v3c: live answer uniformly random with this probability")
+    p.add_argument("--stop-acc", type=float, default=None,
+                   help="stop training once the policy's reward-step accuracy over the last --stop-window cues reaches "
+                        "this (checked every --bin cues; Dave 17 Dec 2026, the multi-hop test)")
+    p.add_argument("--stop-window", type=int, default=500)
     p.add_argument("--ablation-cues", type=int, default=0,
                    help="cls: after training, this many cues per ablation mode (no learning; see the docstring)")
     p.add_argument("--td-lambda", type=float, default=0.0, help="v2 option 1: λ of the truncated λ-return")
@@ -130,7 +134,7 @@ def main(argv=None):
     act_gen = torch.Generator().manual_seed(20_000 + args.seed)
     cue_order = rng.integers(0, len(cue_rows), args.cues)
     st = {k: [] for k in ("cue", "kind", "label", "answer", "reward", "steered", "policy_answer")}
-    t0, k_noise = time.perf_counter(), 0
+    t0, k_noise, stopped_at = time.perf_counter(), 0, None
     for c, ci in enumerate(cue_order):
         lab = int(y_cue[ci])
         for step in range(args.delay + 1):
@@ -158,6 +162,14 @@ def main(argv=None):
             m = (np.array(st["kind"]) == args.delay) & (np.array(st["cue"]) >= c + 1 - args.bin)
             log(f"cues {c + 1}: reward-step accuracy {np.mean(np.array(st['reward'])[m]):.3f}  "
                 f"{time.perf_counter() - t0:.0f}s")
+            if args.stop_acc is not None and c + 1 >= args.stop_window:
+                kind, cue = np.array(st["kind"]), np.array(st["cue"])
+                w = (kind == args.delay) & (cue >= c + 1 - args.stop_window)
+                acc_w = float((np.array(st["policy_answer"])[w] == np.array(st["label"])[w]).mean())
+                if acc_w >= args.stop_acc:
+                    log(f"stop: policy accuracy {acc_w:.3f} over the last {args.stop_window} cues >= {args.stop_acc}")
+                    stopped_at = c + 1
+                    break
     st = {k: np.array(v) for k, v in st.items()}
     ablation, abl_steps = {}, {}
     if args.ablation_cues and args.model == "cls":
@@ -186,19 +198,20 @@ def main(argv=None):
     np.savez(os.path.join(args.out, "steps.npz"), **st)
     rs = st["kind"] == args.delay
     cs = st["kind"] == 0
-    bins = [float(st["reward"][rs & (st["cue"] // args.bin == b)].mean()) for b in range(args.cues // args.bin)]
+    n_cues = int(st["cue"].max()) + 1
+    bins = [float(st["reward"][rs & (st["cue"] // args.bin == b)].mean()) for b in range(n_cues // args.bin)]
     summary = {"reward_step_acc": float(st["reward"][rs].mean()), "reward_step_acc_bins": bins,
                "cue_step_acc": float((st["answer"][cs] == st["label"][cs]).mean()),
                "ltm_cue_ceiling": float(ltm_cue_ok.mean()), "chance": 0.5,
                "steered_cue_acc": float((st["steered"][cs] == st["label"][cs]).mean()) if args.window else None,
                "steered_cue_acc_bins": [float((st["steered"][cs & (st["cue"] // args.bin == b)] ==
                                                st["label"][cs & (st["cue"] // args.bin == b)]).mean())
-                                        for b in range(args.cues // args.bin)] if args.window else None,
+                                        for b in range(n_cues // args.bin)] if args.window else None,
                "reward_step_policy_acc": float((st["policy_answer"][rs] == st["label"][rs]).mean()),
                "reward_step_policy_acc_bins": [float((st["policy_answer"][rs & (st["cue"] // args.bin == b)] ==
                                                       st["label"][rs & (st["cue"] // args.bin == b)]).mean())
-                                               for b in range(args.cues // args.bin)],
-               "ablation": ablation or None,
+                                               for b in range(n_cues // args.bin)],
+               "ablation": ablation or None, "cues_run": n_cues, "stopped_at": stopped_at,
                "td_updates": len(getattr(model, "td_stats", [])),
                "rollout_updates": len(getattr(model, "ep_stats", [])),
                "last_bin": bins[-1] if bins else None, "train_time": time.perf_counter() - t0}
