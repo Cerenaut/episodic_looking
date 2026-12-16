@@ -286,6 +286,12 @@ def main(argv=None):
                     hits = np.array([conf[g, group_label[g]] for g in range(len(group_ids))], dtype=float)
                     tot = conf.sum(1).astype(float)
                     others = np.arange(len(group_ids)) != gi
+                    # Dave 16 Dec 2026: Protection over the classes already presented in the current task only (the
+                    # paper's Protection also counts classes not yet presented, which mostly still hold the previous
+                    # task's labels); and every class's held-out accuracy, so other variants need no rerun
+                    presented = others & (n > 0)
+                    prot_presented = float(hits[presented].sum() / tot[presented].sum()) if presented.any() else None
+                    group_recall = (hits / np.maximum(tot, 1)).round(4).tolist()
                     for v in crossed:
                         fewshot_file.write(json.dumps({
                             "t": t, "task": ti, "task_name": name, "t_task": tt, "group": int(group_ids[gi]),
@@ -293,6 +299,8 @@ def main(argv=None):
                             "recall": float(hits[gi] / tot[gi]),
                             "memorisation": float((mem_pred == train.y[mem_idx]).float().mean()),
                             "protection": float(hits[others].sum() / tot[others].sum()),
+                            "protection_presented": prot_presented, "presented": presented.tolist(),
+                            "group_recall": group_recall,
                             # other classes' held-out samples labelled as this class (a bias towards the current class
                             # raises recall without generalising; 15 Nov check of the heads' one-shot recall)
                             "to_current": float(conf[others, group_label[gi]].sum() / tot[others].sum()),
