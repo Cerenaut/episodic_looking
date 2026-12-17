@@ -126,10 +126,10 @@ def main(argv=None):
             np.zeros(len(stream), dtype=bool)
         act_gen = torch.Generator().manual_seed(20_000 + args.seed)  # the answers drawn from the output softmax
         steps = {k: [] for k in ("t", "fine", "y", "action", "reward", "draw", "cluster")}
-        trace = None
+        reward_trace = None
         if args.reward_trace is not None:
             tr_st = np.load(os.path.join(args.reward_trace, "steps.npz"))
-            trace = {int(t): (int(a), int(r), int(f)) for t, a, r, f in zip(tr_st["t"], tr_st["action"], tr_st["reward"], tr_st["fine"])}
+            reward_trace = {int(t): (int(a), int(r), int(f)) for t, a, r, f in zip(tr_st["t"], tr_st["action"], tr_st["reward"], tr_st["fine"])}
     sched["stream_sha256"] = cifar.stream_hash(stream)
     with open(os.path.join(args.out, "schedule.json"), "w") as f:
         json.dump(sched, f, indent=1)
@@ -162,6 +162,10 @@ def main(argv=None):
         model.learn_zeros = False
     if task and args.model == "cls":
         model.learn_penalty = not args.no_penalty_learning
+    think_file = None
+    if task and args.model == "cls" and args.stm_trace:  # the thinking trace (CLSModel.trace; Dave 17 Dec 2026)
+        model.trace = []
+        think_file = open(os.path.join(args.out, "stm_trace.jsonl"), "w")
     if task and args.trace_window > 0:
         from single_stream.models import EligibilityTrace
         weights = [float(v) for v in args.trace_weights.split(",")][:args.trace_window]
@@ -259,8 +263,8 @@ def main(argv=None):
             t0 = time.perf_counter()
             if task and ph["kind"] != "pretrain":
                 pos, yy = ph["start"] + j, int(y_tr[r])
-                if trace is not None:
-                    ta, tr_r, tf = trace[pos]
+                if reward_trace is not None:
+                    ta, tr_r, tf = reward_trace[pos]
                     assert tf == int(fine[idx]), f"--reward-trace: a different stream at {pos}"
                     a, rew = model.observe_reward(x_tr[r:r + 1], lambda act: tr_r, act_gen, force_action=ta)
                 else:
@@ -268,6 +272,9 @@ def main(argv=None):
                         x_tr[r:r + 1], lambda act: 1 if (act == yy and draws[pos]) else (-1 if (act != yy and pen[pos]) else 0),
                         act_gen)
                 pred = a
+                while think_file is not None and model.trace:
+                    think_file.write(json.dumps({**model.trace.pop(0), "t": pos, "fine": int(fine[idx]), "y": yy,
+                                                 "action": int(a[0]), "reward": rew}) + "\n")
                 for k, v in (("t", pos), ("fine", int(fine[idx])), ("y", yy), ("action", int(a[0])),
                              ("reward", rew), ("draw", bool(draws[pos])), ("cluster", int(clusters[pos]))):
                     steps[k].append(v)
