@@ -590,7 +590,7 @@ class BufferedReplayLTM(StreamModel):
             for _ in range(self.steps):
                 self._replay_step(live)
 
-    def observe_reward(self, x, reward_fn, gen):
+    def observe_reward(self, x, reward_fn, gen, force_action=None):
         """Sparse-reward task (Dave 1 Dec 2026), one sample: the action is drawn from the softmax of the LTM's output
         (`gen`); reward_fn(action) -> 1 or 0. The LTM learns only from rewarded outcomes: a rewarded sample is stored
         with its action as the label; an unrewarded one is not stored. Sleeps keep their period in exposures.
@@ -602,7 +602,8 @@ class BufferedReplayLTM(StreamModel):
         with torch.no_grad():
             self.net.eval()
             logits = self.net(x)
-        a = sample_action(logits, gen)
+        # force_action: the --reward-trace control (Dave 17 Dec 2026): another run's answer, not sampled
+        a = sample_action(logits, gen) if force_action is None else torch.tensor([force_action])
         r = reward_fn(int(a[0]))
         if r > 0:  # a penalty (-1, Dave 17 Dec 2026) gives no label, so it is not learnt (like-for-like rule)
             self.buffer.write((x, a), self.novelty(logits, a))

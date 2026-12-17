@@ -65,11 +65,17 @@ def parse_args(argv=None):
     g.add_argument("--penalty-p", type=float, default=None,
                    help="sparse reward: a wrong answer gets -1 with this probability (Dave 17 Dec 2026)")
     g.add_argument("--no-penalty-learning", action="store_true", help="cls: the RL-STM ignores -1 (an ablation)")
+    g.add_argument("--reward-trace", default=None,
+                   help="buffered: a control (Dave 17 Dec 2026): replay another run's answers and rewards (its steps.npz) "
+                        "instead of the model's own, so the LTM stores exactly the samples that run was rewarded on; "
+                        "the stream must be the same (checked)")
     g.add_argument("--intro-phases", type=int, default=2, help="3-way task: introduction phases")
     g.add_argument("--per-class", type=int, default=256, help="3-way task: images of each introduced class")
     args = p.parse_args(argv)
     if len(args.pair.split(",")) == 3 and (args.reward_p is None or args.cluster_mean is None):
         p.error("a 3-way --pair is the sparse-reward task: give --reward-p and --cluster-mean")
+    if args.reward_trace is not None and (args.reward_p is None or args.model != "buffered"):
+        p.error("--reward-trace is for --model buffered in the sparse-reward task")
     if args.reward_p is not None:
         if not args.paired:
             p.error("--reward-p needs --paired")
@@ -117,6 +123,10 @@ def main(argv=None):
             np.zeros(len(stream), dtype=bool)
         act_gen = torch.Generator().manual_seed(20_000 + args.seed)  # the answers drawn from the output softmax
         steps = {k: [] for k in ("t", "fine", "y", "action", "reward", "draw", "cluster")}
+        trace = None
+        if args.reward_trace is not None:
+            tr_st = np.load(os.path.join(args.reward_trace, "steps.npz"))
+            trace = {int(t): (int(a), int(r), int(f)) for t, a, r, f in zip(tr_st["t"], tr_st["action"], tr_st["reward"], tr_st["fine"])}
     sched["stream_sha256"] = cifar.stream_hash(stream)
     with open(os.path.join(args.out, "schedule.json"), "w") as f:
         json.dump(sched, f, indent=1)
@@ -244,9 +254,14 @@ def main(argv=None):
             t0 = time.perf_counter()
             if task and ph["kind"] != "pretrain":
                 pos, yy = ph["start"] + j, int(y_tr[r])
-                a, rew = model.observe_reward(
-                    x_tr[r:r + 1], lambda act: 1 if (act == yy and draws[pos]) else (-1 if (act != yy and pen[pos]) else 0),
-                    act_gen)
+                if trace is not None:
+                    ta, tr_r, tf = trace[pos]
+                    assert tf == int(fine[idx]), f"--reward-trace: a different stream at {pos}"
+                    a, rew = model.observe_reward(x_tr[r:r + 1], lambda act: tr_r, act_gen, force_action=ta)
+                else:
+                    a, rew = model.observe_reward(
+                        x_tr[r:r + 1], lambda act: 1 if (act == yy and draws[pos]) else (-1 if (act != yy and pen[pos]) else 0),
+                        act_gen)
                 pred = a
                 for k, v in (("t", pos), ("fine", int(fine[idx])), ("y", yy), ("action", int(a[0])),
                              ("reward", rew), ("draw", bool(draws[pos])), ("cluster", int(clusters[pos]))):
