@@ -69,6 +69,9 @@ def parse_args(argv=None):
                    help="buffered: a control (Dave 17 Dec 2026): replay another run's answers and rewards (its steps.npz) "
                         "instead of the model's own, so the LTM stores exactly the samples that run was rewarded on; "
                         "the stream must be the same (checked)")
+    g.add_argument("--log-confusion", action="store_true",
+                   help="each checkpoint also logs, per fine class, the counts of each predicted label on its test images "
+                        "(conf; Dave 17 Dec 2026)")
     g.add_argument("--intro-phases", type=int, default=2, help="3-way task: introduction phases")
     g.add_argument("--per-class", type=int, default=256, help="3-way task: images of each introduced class")
     args = p.parse_args(argv)
@@ -241,6 +244,8 @@ def main(argv=None):
                    "acc_ltm": None if p_ltm is None else
                    {str(f): float((p_ltm == evals.y.numpy())[f_ev == f].mean()) for f in classes},
                    "online_acc": online_correct / t_phase if t_phase else None}
+            if args.log_confusion:
+                rec["conf"] = {str(f): np.bincount(p[f_ev == f], minlength=len(pair)).tolist() for f in classes}
             eval_time += time.perf_counter() - t0
             records.append(rec)
             ev_file.write(json.dumps(rec) + "\n")
