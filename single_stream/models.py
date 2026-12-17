@@ -742,14 +742,27 @@ class CLSModel(StreamModel):
             return self._probe(x, y, prev, window)
 
     learn_penalty = False  # the 3-way sparse-reward task: think away from an answer that earned -1
+    penalty_stop = None  # the -1 loop's target p(a) <= penalty_stop; None: 1 - stop_p, as the +1 loop (Dave 18 Dec 2026)
+
+    @torch.no_grad()
+    def _quiet_dist(self, x, prev=None):
+        """The biased output's full softmax on x (as _quiet_probe: under a forked RNG, so it changes nothing)."""
+        with torch.random.fork_rng(devices=[]):
+            return F.softmax(self.stm.episode(x, prev=prev)["logits"][-1], dim=1)[0].tolist()
 
     def _avoid(self, x, a, prev=None):
         """Thinking away from a wrong answer (Dave 17 Dec 2026, a -1 in the 3-way sparse-reward task): as _live, but each
-        episode is scored on q = 1 - p(a) (RLSTM.episode(avoid=a)) and the probe stops once q >= stop_p (p(a) <= 1 -
-        stop_p), or after `patience` blocks without gain, or at the cap; interleaved replay as _live."""
+        episode is scored on q = 1 - p(a) (RLSTM.episode(avoid=a)) and the probe stops once p(a) <= penalty_stop
+        (default 1 - stop_p), or after `patience` blocks without gain, or at the cap; interleaved replay as _live.
+        With `trace` set, appends a record (kind "avoid"): the full softmax before and after, p(a) per block, the
+        repeats used and why it stopped."""
+        target = 1.0 - (self.penalty_stop if self.penalty_stop is not None else 1.0 - self.stop_p)
         q = lambda: 1.0 - self._probe(x, a, prev)
         q_prev = q() if self.block > 0 else None
         flat = 0
+        rec = None
+        if self.trace is not None:
+            rec = {"kind": "avoid", "dist0": self._quiet_dist(x, prev), "blocks": [], "stop": "cap"}
         for k in range(self.repeats):
             if k > 0:
                 self._replay(self.interleave)
@@ -757,10 +770,17 @@ class CLSModel(StreamModel):
             self.live_episodes += 1
             if self.block > 0 and (k + 1) % self.block == 0 and k + 1 < self.repeats:
                 q_now = q()
+                if rec is not None:
+                    rec["blocks"].append([k + 1, 1.0 - q_now])
                 flat = flat + 1 if q_now - q_prev < self.gain_eps else 0
-                if q_now >= self.stop_p or (self.patience and q_now >= 0.5 and flat >= self.patience):
+                if q_now >= target or (self.patience and q_now >= 0.5 and flat >= self.patience):
+                    if rec is not None:
+                        rec["stop"] = "target" if q_now >= target else "patience"
                     break
                 q_prev = q_now
+        if rec is not None:
+            rec.update(repeats=k + 1, dist_end=self._quiet_dist(x, prev))
+            self.trace.append(rec)
 
     def _live(self, x, y, prev=None, window=None):
         pred = None

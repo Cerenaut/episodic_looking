@@ -65,6 +65,8 @@ def parse_args(argv=None):
     g.add_argument("--penalty-p", type=float, default=None,
                    help="sparse reward: a wrong answer gets -1 with this probability (Dave 17 Dec 2026)")
     g.add_argument("--no-penalty-learning", action="store_true", help="cls: the RL-STM ignores -1 (an ablation)")
+    g.add_argument("--penalty-stop", type=float, default=None,
+                   help="cls: the -1 loop thinks until p(wrong answer) <= this (default 1 - --stm-stop-p; Dave 18 Dec 2026)")
     g.add_argument("--reward-trace", default=None,
                    help="buffered: a control (Dave 17 Dec 2026): replay another run's answers and rewards (its steps.npz) "
                         "instead of the model's own, so the LTM stores exactly the samples that run was rewarded on; "
@@ -162,6 +164,7 @@ def main(argv=None):
         model.learn_zeros = False
     if task and args.model == "cls":
         model.learn_penalty = not args.no_penalty_learning
+        model.penalty_stop = args.penalty_stop
     think_file = None
     if task and args.model == "cls" and args.stm_trace:  # the thinking trace (CLSModel.trace; Dave 17 Dec 2026)
         model.trace = []
