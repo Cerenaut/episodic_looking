@@ -77,8 +77,9 @@ def parse_args(argv=None):
     g.add_argument("--intro-phases", type=int, default=2, help="3-way task: introduction phases")
     g.add_argument("--per-class", type=int, default=256, help="3-way task: images of each introduced class")
     args = p.parse_args(argv)
-    if len(args.pair.split(",")) == 3 and (args.reward_p is None or args.cluster_mean is None):
-        p.error("a 3-way --pair is the sparse-reward task: give --reward-p and --cluster-mean")
+    if len(args.pair.split(",")) == 3 and args.cluster_mean is None:
+        # the 3-way task: sparse (or dense) reward with --reward-p, or labels on every sample without it (Dave 18 Dec 2026)
+        p.error("a 3-way --pair needs --cluster-mean")
     if args.reward_trace is not None and (args.reward_p is None or args.model != "buffered"):
         p.error("--reward-trace is for --model buffered in the sparse-reward task")
     if args.reward_p is not None:
@@ -117,9 +118,10 @@ def main(argv=None):
     args.stm_delay = args.head_delay = pretrain_len  # the STM variants come online when the pre-training ends
     stream = sched.pop("stream")
     np.save(os.path.join(args.out, "stream.npy"), stream)
-    if task:
+    if "clusters" in sched:  # the sparse-reward streams and the 3-way streams (labels or reward)
         clusters = sched.pop("clusters")
         np.save(os.path.join(args.out, "clusters.npy"), clusters)
+    if task:
         # whether a right answer at each stream position is rewarded: fixed per seed, the same for every model
         draws = np.random.default_rng([args.seed, 1]).random(len(stream)) < args.reward_p
         np.save(os.path.join(args.out, "reward_draws.npy"), draws)
