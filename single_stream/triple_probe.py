@@ -47,6 +47,7 @@ def main():
     p.add_argument("--val-per-class", type=int, default=100)
     p.add_argument("--split-seed", type=int, default=0)
     p.add_argument("--bases", nargs="*", default=["10,19", "1,5", "4,12"], help="pairs to extend by a third class")
+    p.add_argument("--exclude", default="", help="coarse classes never used as the third class (comma list)")
     p.add_argument("--draws", type=int, default=3)
     p.add_argument("--threads", type=int, default=2)
     p.add_argument("--out", required=True)
@@ -63,7 +64,7 @@ def main():
     for base in args.bases:
         a, b = map(int, base.split(","))
         for c in range(20):
-            if c in (a, b):
+            if c in (a, b) or c in {int(v) for v in args.exclude.split(",") if v}:
                 continue
             group = (a, b, c)
             sides = {g: cifar.fine_of(coarse, fine, g) for g in group}
