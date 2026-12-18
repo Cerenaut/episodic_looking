@@ -71,6 +71,8 @@ def parse_args(argv=None):
                    help="buffered: a control (Dave 17 Dec 2026): replay another run's answers and rewards (its steps.npz) "
                         "instead of the model's own, so the LTM stores exactly the samples that run was rewarded on; "
                         "the stream must be the same (checked)")
+    g.add_argument("--stop-after-pretrain", action="store_true",
+                   help="stop after the checkpoint that ends pretraining (screening the zero-shot structure; Dave 18 Dec 2026)")
     g.add_argument("--log-confusion", action="store_true",
                    help="each checkpoint also logs, per fine class, the counts of each predicted label on its test images "
                         "(conf; Dave 17 Dec 2026)")
@@ -263,6 +265,11 @@ def main(argv=None):
 
         if ph["kind"] != "pretrain":
             checkpoint(0)
+            if args.stop_after_pretrain:
+                ev_file.close()
+                json.dump({"stopped_after_pretrain": True}, open(os.path.join(args.out, "summary.json"), "w"))
+                log("stopped after pretraining (--stop-after-pretrain)")
+                return
         for j, idx in enumerate(seg):
             r = row_of[int(idx)]
             t0 = time.perf_counter()
